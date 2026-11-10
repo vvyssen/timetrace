@@ -51,10 +51,20 @@ def _utc(t):
 
 
 def fetch_intervals(start, end, device="all", cfg=None):
+    """Classified intervals of every device (or one) in [start, end), with the duration rules applied.
+    Fresh dicts each call: callers may change them."""
     cfg = cfg or config.get()
-    from . import demo
+    from . import demo, store
     if demo.ON:
         return demo.intervals(start, end, device, cfg)
+    rows = store.rows(start, end, cfg) if store.enabled() else compute_range(start, end, cfg)
+    rows = [r for r in rows if device_match(r["source"], r["device"], device)]
+    C.apply_duration_rules(rows, cfg)
+    return rows
+
+
+def compute_range(start, end, cfg):
+    """Read ActivityWatch for [start, end] and classify every event, all devices, before duration rules."""
     start_s, end_s = _utc(start), _utc(end)
     buckets = aw.buckets()
     ignore_b, ignore_a = set(cfg["ignore_bundles"]), set(cfg["ignore_apps"])
@@ -64,8 +74,6 @@ def fetch_intervals(start, end, device="all", cfg=None):
         if b.get("client") != SCREENTIME_CLIENT:
             continue
         name = b.get("hostname") or "iPhone"
-        if not device_match("ios", name, device):
-            continue
         for e in aw.events(b["id"], start_s, end_s):
             d = e.get("data") or {}
             bundle = d.get("app") or "?"
@@ -83,18 +91,17 @@ def fetch_intervals(start, end, device="all", cfg=None):
                 "start": ts, "end": ts + timedelta(seconds=dur), "seconds": dur,
             })
 
+    C.opencode_prefetch(start, end)  # one read of opencode's log for the whole range
     windows = [b for b in buckets.values() if b.get("type") == "currentwindow"]
     afks = [b for b in buckets.values() if b.get("type") == "afkstatus"]
     multi = len({b.get("hostname") for b in windows}) > 1
     for b in windows:
         host = b.get("hostname") or "Mac"
         name = host if multi else "Mac"
-        if not device_match("mac", name, device):
-            continue
-        afk = []
+        afk = C.Spans([])
         for a in afks:
             if a.get("hostname") == b.get("hostname"):
-                afk = C.afk_intervals(aw.events(a["id"], start_s, end_s))
+                afk = C.Spans(C.afk_intervals(aw.events(a["id"], start_s, end_s)))
                 break
         for e in aw.events(b["id"], start_s, end_s):
             dur = e.get("duration") or 0
@@ -108,7 +115,7 @@ def fetch_intervals(start, end, device="all", cfg=None):
             ts = C.iso(e["timestamp"])
             en = ts + timedelta(seconds=dur)
             if afk:
-                dur = C.overlap_seconds(ts, en, afk)
+                dur = afk.overlap(ts, en)
             if dur <= 1:
                 continue
             cls = C.classify_mac_at(app, title, ts, en, cfg)
@@ -119,7 +126,6 @@ def fetch_intervals(start, end, device="all", cfg=None):
                 "evaluation": cls["evaluation"], "rule": cls["rule"],
                 "start": ts, "end": ts + timedelta(seconds=dur), "seconds": dur,
             })
-    C.apply_duration_rules(out, cfg)
     return out
 
 

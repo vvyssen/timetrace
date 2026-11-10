@@ -24,6 +24,11 @@ DOC_PATHS = SUPPORT / "doc-paths.json"      # file name -> path once matched, ke
 RECENT_SNAPSHOT = SUPPORT / "recent-docs.json"  # copy of those lists, written by the Full Disk Access helper
 DOCS_STATUS = SUPPORT / "docs-status.json"
 BIOME_SYNC_DB = HOME / "Library" / "Biome" / "sync" / "sync.db"
+# iPhone Shortcuts automations append to these (iCloud Drive › Shortcuts › timetrace, or iCloud Drive › timetrace)
+PHONELOG_SOURCES = [HOME / "Library" / "Mobile Documents" / "iCloud~is~workflow~my~workflows" / "Documents" / "timetrace",
+                    HOME / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "timetrace"]
+PHONELOG_SNAPSHOT = SUPPORT / "phone"           # copy made by the Full Disk Access helper
+CACHE_DB = SUPPORT / "cache.sqlite"             # classified intervals per day (store.py), safe to delete
 
 
 def ensure_dirs():

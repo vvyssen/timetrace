@@ -35,6 +35,7 @@ two evaluations — that is intended, not a bug.
 timetrace summary  --since 7d --group-by domain,evaluation   # where time went (fields: domain, subdomain,
                                                               # evaluation, project, app, device, date, hour, weekday)
 timetrace timeline --date yesterday [--device iphone]        # what happened when
+timetrace rhythm   --since 7d --format json                # per waking day: got up / fell asleep, deep focus, pickups
 timetrace query    --since 30d --sql "select app, round(sum(seconds)/3600.0,2) h from intervals group by app order by h desc limit 10"
 timetrace schema   # table columns, buckets, caveats       timetrace taxonomy --json   # labels and rules
 timetrace suggest  --days 14 --format json                  # items that still need a tag
@@ -51,6 +52,10 @@ Devices: `--device all|mac|iphone|ipad`. Times are shown in local time.
 - iPhone/iPad data is app-level only: no page titles, no chat partners. Do not infer what was read or who was messaged.
 - Mac data only exists since ActivityWatch was installed; iPhone/iPad data goes back as far as Screen Time kept it.
 - Browser time without a site keyword stays under a generic "web browsing" project.
+- `rhythm` groups by waking day (getting up → falling asleep, often past midnight); `summary` stays on calendar days.
+  Wake and sleep times are inferred from when all devices go quiet. Call them estimates, never measured sleep.
+  `out` (time away from home) and `steps` come from optional iPhone Shortcuts logs; they are null when not set up
+  (`timetrace phonelog` shows the state). Never present null as zero.
 
 ## Helping the user tag
 The user can get the full hand-off prompt with `timetrace agent prompt`; the workflow it asks for:

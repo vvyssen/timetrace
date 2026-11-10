@@ -2,6 +2,7 @@
 import bisect
 import collections
 import datetime as dt
+import functools
 import json
 import os
 import plistlib
@@ -38,6 +39,7 @@ def fmt_dur(sec):
     return f"{s}s"
 
 
+@functools.lru_cache(maxsize=50_000)  # the same few thousand titles come back all the time
 def clean_title(t):
     t = t or ""
     t = re.sub(r"\s*[—–-]\s*\d+\s*[×x]\s*\d+\s*$", "", t)
@@ -46,6 +48,7 @@ def clean_title(t):
     return re.sub(r"\s+", " ", t).strip(" —–-|")
 
 
+@functools.lru_cache(maxsize=50_000)
 def context_key(app, title):
     """A stable 'what was this window about' key: project dir for terminals, file for editors."""
     t = clean_title(title)
@@ -88,7 +91,22 @@ def classify_ios(bundle, name, cfg=None):
 ANY_TITLE = ("", ".", ".*")
 
 
+_mcache = {"cfg": None, "hits": {}}
+
+
 def _match(app, title, cfg):
+    """First matching rule; memoized per config object (a new config dict means new rules)."""
+    if _mcache["cfg"] is not cfg:
+        _mcache.update(cfg=cfg, hits={})
+    key = (app, title)
+    if key not in _mcache["hits"]:
+        if len(_mcache["hits"]) > 100_000:
+            _mcache["hits"].clear()
+        _mcache["hits"][key] = _match_uncached(app, title, cfg)
+    return _mcache["hits"][key]
+
+
+def _match_uncached(app, title, cfg):
     for r in cfg["mac_rules"]:
         apps = r.get("apps", [])
         if "*" not in apps and app not in apps:
@@ -136,13 +154,19 @@ def _opencode_load(lo_ms, hi_ms):
     _oc.update(lo=lo_ms, hi=hi_ms, times=times, dirs=dirs)
 
 
+def opencode_prefetch(start, end, lead=1800, lag=900):
+    """Load opencode's message times for a whole range at once (instead of growing it event by event)."""
+    _opencode_load(int(start.timestamp() * 1000) - lead * 1000, int(end.timestamp() * 1000) + lag * 1000)
+
+
 def opencode_dir_at(start, end, lead=1800, lag=900):
     """Directory of the busiest opencode session in [start-lead, end+lag] — wide, because reading a
     long answer can mean 10-20 minutes without a new message."""
     lo = int(start.timestamp() * 1000) - lead * 1000
     hi = int(end.timestamp() * 1000) + lag * 1000
-    day = 86_400_000  # on a miss, load ±2 days around the union so long queries reload rarely
-    _opencode_load(min(lo, _oc["lo"] or lo) - 2 * day, max(hi, _oc["hi"] or hi) + 2 * day)
+    day = 86_400_000
+    if _oc["lo"] is None or lo < _oc["lo"] or hi > _oc["hi"]:  # on a miss only: load ±2 days around the union
+        _opencode_load(min(lo, _oc["lo"] or lo) - 2 * day, max(hi, _oc["hi"] or hi) + 2 * day)
     i, j = bisect.bisect_left(_oc["times"], lo), bisect.bisect_right(_oc["times"], hi)
     if i >= j:
         return None
@@ -333,3 +357,28 @@ def overlap_seconds(a, b, intervals):
         if hi > lo:
             total += (hi - lo).total_seconds()
     return total
+
+
+class Spans:
+    """Sorted, merged (start, end) spans with fast overlap queries."""
+
+    def __init__(self, intervals):
+        merged = []
+        for s, e in sorted(intervals):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        self.spans = merged
+        self.ends = [e for _, e in merged]
+
+    def __bool__(self):
+        return bool(self.spans)
+
+    def overlap(self, a, b):
+        total, i = 0.0, bisect.bisect_right(self.ends, a)
+        while i < len(self.spans) and self.spans[i][0] < b:
+            s, e = self.spans[i]
+            total += (min(b, e) - max(a, s)).total_seconds()
+            i += 1
+        return total

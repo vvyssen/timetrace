@@ -51,6 +51,66 @@ def cmd_timeline(a):
     emit(Q.timeline(start, end, a.device, a.min_seconds, a.merge_gap, a.limit), Q.TIMELINE_FIELDS, a.format)
 
 
+def _clock(iso, day):
+    """'04:12', or '+1 04:12' when it falls on a later day than `day` (the waking day's date)."""
+    if not iso:
+        return "-"
+    t = datetime.fromisoformat(iso)
+    n = (t.date() - datetime.fromisoformat(day).date()).days
+    return f"+{n} {t:%H:%M}" if n > 0 else f"{t:%H:%M}"
+
+
+def cmd_rhythm(a):
+    from . import rhythm as R
+    start, end = _range(a)
+    res = R.analyze(start, end)
+    if a.format == "json":
+        print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
+        return
+    rows = []
+    for d in res["days"]:
+        p, f = d["pickups"], d["focus"]
+        rows.append({"day": d["date"], "wake": _clock(d["wake"], d["date"]),
+                     "sleep": "(awake)" if d["ongoing"] else _clock(d["sleep"], d["date"]),
+                     "slept": C.fmt_dur(d["slept"]), "awake": C.fmt_dur(d["awake"]), "focus": C.fmt_dur(f["seconds"]), "blocks": f["count"],
+                     "pickups": p["count"], "quick": p["short"], "at_work": p["at_work"],
+                     "back": C.fmt_dur(p["back_median"]) if p["back_median"] is not None else "-",
+                     "out": f'{C.fmt_dur(d["out"]["seconds"])} ({d["out"]["count"]}×)' if d["out"] else "-",
+                     "steps": d["steps"] if d["steps"] is not None else "-",
+                     "first_apps": " ".join(f"{n}×{k}" for k, n in p["first_apps"][:3])})
+    if a.format == "table":
+        print(f"# waking days from {start.astimezone(Q.LOCAL):%Y-%m-%d %H:%M} to {end.astimezone(Q.LOCAL):%Y-%m-%d %H:%M} · "
+              "sleep inferred from use of all devices · +1 = next day", file=sys.stderr)
+    emit(rows, ["day", "wake", "sleep", "slept", "awake", "focus", "blocks", "pickups", "quick", "at_work", "back", "out", "steps", "first_apps"], a.format)
+
+
+def cmd_phonelog(a):
+    from . import phonelog
+    if a.init:
+        print(f"ready: {phonelog.init()}  (iCloud Drive › Shortcuts › timetrace)")
+    if a.shortcuts:
+        from . import ishortcuts
+        for f in ishortcuts.install(settings.load()["lang"]):
+            print(f"opened {f.name} — click “Add Shortcut” in Shortcuts")
+        print("They sync to the iPhone through iCloud. On the iPhone, add three automations that run them:\n"
+              "  Leave › Home › Run Immediately → the 'left home' shortcut\n"
+              "  Arrive › Home › Run Immediately → the 'got home' shortcut\n"
+              "  Time of Day (e.g. 12:00 daily) › Run Immediately → the 'export steps' shortcut")
+    s = phonelog.status()
+    if a.json:
+        print(json.dumps(s, ensure_ascii=False, indent=2))
+        return
+    for kind, label in (("places", "leave / arrive home"), ("steps", "steps per hour")):
+        x = s[kind]
+        if not x["found"]:
+            print(f"– {label}: no {phonelog.FILES[kind]} yet (run with --init)")
+        elif not x["entries"]:
+            print(f"– {label}: file ready, nothing logged yet  ({x['path']})")
+        else:
+            print(f"✓ {label}: {x['entries']} entries, last {x['last'] or '-'}  ({x['path']})")
+    print(f"The iPhone automations append to {s['folder']}; how to set them up: dashboard › Settings › Leaving home and steps.")
+
+
 def cmd_query(a):
     start, end = _range(a)
     cols, rows = Q.query(start, end, a.sql, a.device, a.limit)
@@ -127,6 +187,14 @@ def cmd_doctor(a):
     for name, up in s["services"].items():
         print(f"{ok(up)} service {name}")
     print(f"{ok(s['config'])} config {paths.CONFIG}")
+    from . import store
+    st = store.status()
+    print(f"{'✓' if st['enabled'] else '–'} background precompute  " + (f"on, {st['days']} days cached ({st['bytes'] // 1024} KB)" if st["enabled"] else "off (views are computed when opened)"))
+    from . import phonelog
+    pls = phonelog.status()
+    for kind, label in (("places", "iPhone leave/arrive log"), ("steps", "iPhone steps log")):
+        x = pls[kind]
+        print(f"{'✓' if x['found'] and x['entries'] else '–'} {label}  " + (f"{x['entries']} entries, last {x['last']}" if x["found"] else "not set up (optional)"))
     from . import services
     for c in services.conflicts():
         print(f"! {c}")
@@ -318,6 +386,19 @@ def build_parser():
     t.add_argument("--format", **fmt)
     t.add_argument("--limit", type=int, default=200)
     t.set_defaults(func=cmd_timeline)
+
+    rh = sub.add_parser("rhythm", help="per waking day: when you got up and fell asleep, deep focus, phone pickups",
+                        description="Days run from getting up to falling asleep (often after midnight), inferred from use of all "
+                                    "devices. Default range: waking days that began in the last 7 days.")
+    add_range(rh)
+    rh.add_argument("--format", **fmt)
+    rh.set_defaults(func=cmd_rhythm)
+
+    pl = sub.add_parser("phonelog", help="leaving / arriving home and steps logged by iPhone Shortcuts (optional)")
+    pl.add_argument("--init", action="store_true", help="create iCloud Drive › Shortcuts › timetrace with the two empty files")
+    pl.add_argument("--shortcuts", action="store_true", help="write the three iPhone shortcuts (signed) and open them in Shortcuts to add")
+    pl.add_argument("--json", action="store_true")
+    pl.set_defaults(func=cmd_phonelog)
 
     q = sub.add_parser("query", help="read-only SQL over the intervals table")
     add_range(q)

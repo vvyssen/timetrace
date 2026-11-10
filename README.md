@@ -74,8 +74,10 @@ Open it from Spotlight (**Timetrace**, or **时间看板** in Chinese) or with `
 
 - **Overview** — totals by evaluation, per device, per day, per hour, domains and top projects; today / yesterday / 7 / 30 days or any day.
 - **Hours of the week** — in the 7- and 30-day views, a heatmap of hour × day (30 days: averaged by weekday). Filter by evaluation — e.g. *Unwind* — to see when that time happens, with a one-line summary of the peak hours and the late-night share.
+- **Sleep & focus** — its own view, next to Overview and Calendar. The Overview counts calendar days; this view analyses biological days, from getting up to falling asleep, which is often after midnight (the Overview timeline still marks getting up and falling asleep). Every number is shown next to the median of the 7 and 30 waking days before, a few highlights say what moved most, a timeline runs from falling asleep to falling asleep, and the day is broken into periods two ways — counted from getting up (0–2 h, 2–4 h, …, the last hour before sleep) and by the clock (late night counted with the day it belongs to) — each with its use by evaluation, deep focus and pickups against the 30-day median. Sleep is inferred from use of all your devices, with no fixed clock times, so it follows your schedule when it shifts: the longest stretch with no use anywhere is the night, and a quick look in between (turning off an alarm) counts as waking briefly, not getting up. For each day you get when you got up and fell asleep; deep focus (25+ minutes on one thing in Create/Grow, where a break longer than your one-sitting gap ends it and the phone counts); how your Create/Grow time splits into long, medium and fragmented stretches; phone pickups and quick checks; and pickups during Mac work, with how long until you were back. Over 7 or 30 days there's a chart with one row per day. It's an estimate from screen use, not a sleep tracker.
+- **Leaving home and steps (optional)**: iPhone Shortcuts automations write down when you leave and get home, and your steps per hour, to iCloud Drive › Shortcuts › timetrace. Time away and walking then never count as sleep, and each day shows time away and steps. Sleep itself still comes from device use. Setup takes about 5 minutes: *Settings › Leaving home and steps* has the steps, and `timetrace phonelog --init` creates the folder. No Apple Watch is needed; the Health app's own sleep data isn't used, because without a watch it only follows your sleep schedule.
 - **Calendar** — a week view with one lane per device: each block is the main project of that stretch, colored by its evaluation.
-- **Settings** — appearance (match system / light / dark), language, duration rules, phone access and agents; reopen the setup wizard or reset your category rules to the defaults (backed up first).
+- **Settings** — appearance (match system / light / dark), language, duration rules, phone access, background precompute (on by default: recent data is updated every 5 minutes and the common views are prepared, so they open instantly; past days are cached one day at a time in `cache.sqlite`, about 1 MB per 90 days) and agents; reopen the setup wizard or reset your category rules to the defaults (backed up first).
 - Chinese and English, light and dark, colorblind-checked palette, laid out for phones too.
 
 ### On your phone
@@ -103,13 +105,15 @@ timetrace agent install     # registers the MCP server + a skill for Claude Code
 ```bash
 timetrace summary --since 7d --group-by domain,evaluation
 timetrace timeline --date yesterday --device iphone
+timetrace rhythm --since 7d               # per waking day: got up, fell asleep, deep focus, pickups, time away, steps
+timetrace phonelog                        # are the iPhone's leave/arrive and steps logs arriving?
 timetrace query --since 30d --sql "select app, round(sum(seconds)/3600.0,1) h from intervals group by app order by h desc limit 10"
 timetrace suggest --format json          # what still needs a tag
 timetrace tag --keyword my-repo --domain Work --subdomain Development --evaluation Create
 timetrace doctor                         # is data flowing?
 ```
 
-MCP tools: `summary`, `timeline`, `query`, `schema`, `taxonomy`, `suggest`, `tag` (write — agents are told to confirm first), `doctor`. Add `--format json` to any read command when parsing. Ask your agent things like *“where did my time go this week?”* or *“tag the apps I haven't categorized yet”*.
+MCP tools: `summary`, `timeline`, `rhythm`, `query`, `schema`, `taxonomy`, `suggest`, `tag` (write — agents are told to confirm first), `doctor`. Add `--format json` to any read command when parsing. Ask your agent things like *“where did my time go this week?”* or *“tag the apps I haven't categorized yet”*.
 
 ## Your rules
 
@@ -142,6 +146,7 @@ iPhone/iPad ──► Screen Time sync ──► Timetrace Importer ─┴► Ac
 - **iPhone/iPad data is app-level.** Screen Time doesn't record page titles or chat partners, so WeChat is “messaging” whether it's work or family.
 - **Apple Watch, Apple TV and Vision Pro** aren't supported yet (not verified that their usage syncs to the Mac).
 - iPhone/iPad import reads Apple's undocumented Screen Time format via `aw-import-screentime`; a macOS update can break it until the importer catches up. `timetrace doctor` and the dashboard show when the last import happened.
+- **Sleep times are inferred, not measured.** They come from when your devices go quiet. A movie on the Mac with no input, or hours out without touching the phone, can look like sleep, and Screen Time syncing late from the iPhone can move the times until it catches up.
 - Browser time is per window title; for URL-level detail install ActivityWatch's [browser extension](https://github.com/ActivityWatch/aw-watcher-web).
 
 ## Uninstall
