@@ -127,6 +127,7 @@ MCP 工具有：`summary`、`timeline`、`rhythm`、`query`、`schema`、`taxono
 - `mac_rules`：从上往下，先匹配到的生效；窗口标题规则排在整应用的兜底规则之前。`"."` 表示任意标题。
 - `app_defaults`：iPhone/iPad 应用，按 bundle id 归类。
 - `duration_rules`：怎样算「一次」使用，以及多久算「久」。
+- `afk_grace`（可选）：如 `{minutes: 10, subdomains: [科研]}`——这些子领域里，短于该时长的无操作仍计入（读论文不碰键盘）；其他类别照旧按 ActivityWatch 的 3 分钟空闲扣除。
 - `timetrace config import categories.yaml`：直接采用一个现有的规则文件。`timetrace config reset --lang zh`：从内置规则库重新生成。
 - 可选：`timetrace sync-aw --apply` 把领域树同步到 ActivityWatch 自己的分类里，会先备份它原来的设置。
 

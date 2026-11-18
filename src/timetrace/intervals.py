@@ -95,6 +95,9 @@ def compute_range(start, end, cfg):
     windows = [b for b in buckets.values() if b.get("type") == "currentwindow"]
     afks = [b for b in buckets.values() if b.get("type") == "afkstatus"]
     multi = len({b.get("hostname") for b in windows}) > 1
+    grace = cfg.get("afk_grace") or {}  # e.g. reading a paper: idle stretches shorter than this still count
+    grace_s = float(grace.get("minutes") or 0) * 60
+    grace_subs = set(grace.get("subdomains") or [])
     for b in windows:
         host = b.get("hostname") or "Mac"
         name = host if multi else "Mac"
@@ -103,6 +106,7 @@ def compute_range(start, end, cfg):
             if a.get("hostname") == b.get("hostname"):
                 afk = C.Spans(C.afk_intervals(aw.events(a["id"], start_s, end_s)))
                 break
+        lenient = afk.bridged(grace_s) if afk and grace_s and grace_subs else None
         for e in aw.events(b["id"], start_s, end_s):
             dur = e.get("duration") or 0
             if dur <= 1:
@@ -114,11 +118,20 @@ def compute_range(start, end, cfg):
             title = d.get("title") or ""
             ts = C.iso(e["timestamp"])
             en = ts + timedelta(seconds=dur)
-            if afk:
-                dur = afk.overlap(ts, en)
+            dur = afk.overlap(ts, en) if afk else dur
+            if lenient is not None:
+                more = lenient.overlap(ts, en)
+                if max(dur, more) <= 1:
+                    continue
+                cls = C.classify_mac_at(app, title, ts, en, cfg)
+                if cls["subdomain"] in grace_subs:
+                    dur = more
+            elif dur <= 1:
+                continue
+            else:
+                cls = C.classify_mac_at(app, title, ts, en, cfg)
             if dur <= 1:
                 continue
-            cls = C.classify_mac_at(app, title, ts, en, cfg)
             out.append({
                 "device": name, "kind": "Mac", "source": "mac", "app": app, "bundle": "",
                 "title": title, "context": C.context_key(app, title),

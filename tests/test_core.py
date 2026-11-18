@@ -575,3 +575,22 @@ def test_day_cache_matches_live_computation_and_reuses_finished_days(tt, monkeyp
     tt["config"]._cache.update(mtime=None, cfg=None)
     assert all(r["evaluation"] == "提升" for r in I.fetch_intervals(start, end) if r["app"] == "Texifier")  # new rules: recomputed
     assert calls
+
+
+def test_afk_grace_only_lengthens_the_chosen_subdomains(tt, monkeypatch):
+    import timetrace.intervals as I
+    t = lambda m: (T0 + dt.timedelta(minutes=m)).isoformat()
+    win = [{"timestamp": t(0), "duration": 3600, "data": {"app": "Texifier", "title": "paper.tex"}},
+           {"timestamp": t(60), "duration": 3600, "data": {"app": "明日方舟", "title": "明日方舟"}}]
+    active = [(0, 20), (25, 40), (55, 60), (60, 80), (85, 120)]  # idle 5, 15, 5 min
+    afk = [{"timestamp": t(a), "duration": (b - a) * 60, "data": {"status": "not-afk"}} for a, b in active]
+    buckets = {"w": {"id": "w", "type": "currentwindow", "hostname": "mac"}, "a": {"id": "a", "type": "afkstatus", "hostname": "mac"}}
+    fake_aw(monkeypatch, {"w": win, "a": afk}, buckets, [])
+    tt["O"].apply_tags([{"kind": "mac_app", "app": "Texifier", "domain": "学习", "subdomain": "科研", "evaluation": "提升"}])
+    tt["config"]._cache.update(mtime=None, cfg=None)
+    cfg = tt["config"].get()
+    mins = lambda rows, app: round(sum(r["seconds"] for r in rows if r["app"] == app) / 60)
+    rows = I.compute_range(T0, T0 + dt.timedelta(hours=2), cfg)
+    assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (40, 55)
+    rows = I.compute_range(T0, T0 + dt.timedelta(hours=2), {**cfg, "afk_grace": {"minutes": 10, "subdomains": ["科研"]}})
+    assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (45, 55)  # 5-min idle bridged, 15-min idle still out; games untouched

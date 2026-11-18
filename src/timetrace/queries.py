@@ -138,6 +138,7 @@ def schema():
             "iPhone/iPad data is app-level only: no window titles or page content.",
             "A Mac terminal titled just 'OpenCode' is attributed to the opencode session active at that time.",
             f"Duration rules: {cfg.get('duration_rules')}",
+            f"AFK grace (idle stretches shorter than this still count, only for these subdomains): {cfg.get('afk_grace') or 'off'}",
             "summary seconds sum raw intervals; timeline merges adjacent intervals with the same context.",
         ],
         "examples": [

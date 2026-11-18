@@ -122,6 +122,7 @@ One file is the single source of truth: `~/Library/Application Support/timetrace
 - `mac_rules`: first match wins; window-title rules come before app-level fallbacks. `"."` means any title.
 - `app_defaults`: iPhone/iPad apps by bundle id.
 - `duration_rules`: what counts as one sitting, and how long is “long”.
+- `afk_grace` (optional): e.g. `{minutes: 10, subdomains: [Research]}` — for those subdomains, idle stretches shorter than this still count (reading a paper without touching the keyboard). Everything else keeps ActivityWatch's 3-minute AFK cut.
 - `timetrace config import categories.yaml` adopts an existing file; `timetrace config reset --lang en` starts over from the library.
 - Optional: `timetrace sync-aw --apply` mirrors your domain tree into ActivityWatch's own categories (with a backup of its settings).
 

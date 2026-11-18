@@ -147,6 +147,9 @@ def cmd_taxonomy(a):
     print(f"\nduration rules (sitting = gaps ≤ {dr.get('session_gap_seconds', 300) / 60:g} min):")
     for r in dr.get("rules", []):
         print(f"  {', '.join(r['subdomains'])}: one sitting > {r['over_minutes']:g} min → {r['evaluation']}")
+    g = cfg.get("afk_grace") or {}
+    if g.get("minutes") and g.get("subdomains"):
+        print(f"\nAFK grace: idle < {g['minutes']:g} min still counts for {', '.join(g['subdomains'])}")
     print(f"\nmac_rules: {len(cfg['mac_rules'])}   app_defaults (iPhone/iPad): {len(cfg['app_defaults'])}")
     for r in cfg["mac_rules"]:
         print(f"  {r['name']}: {r.get('domain')} > {r.get('subdomain') or '-'} / {r.get('evaluation')}  ({r.get('title_re')})")

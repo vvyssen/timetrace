@@ -375,6 +375,18 @@ class Spans:
     def __bool__(self):
         return bool(self.spans)
 
+    def bridged(self, max_gap_seconds):
+        """The same spans with every gap shorter than max_gap_seconds filled in — what an AFK
+        timeout of that length would have reported (aw-watcher-afk dates AFK back to the last input)."""
+        out = Spans([])
+        for s, e in self.spans:
+            if out.spans and (s - out.spans[-1][1]).total_seconds() < max_gap_seconds:
+                out.spans[-1][1] = max(out.spans[-1][1], e)
+            else:
+                out.spans.append([s, e])
+        out.ends = [e for _, e in out.spans]
+        return out
+
     def overlap(self, a, b):
         total, i = 0.0, bisect.bisect_right(self.ends, a)
         while i < len(self.spans) and self.spans[i][0] < b:
