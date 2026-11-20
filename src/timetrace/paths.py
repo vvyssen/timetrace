@@ -18,6 +18,8 @@ STATIC = PKG / "dashboard" / "static"
 HELPER = PKG / "helper"
 
 OPENCODE_DB = HOME / ".local" / "share" / "opencode" / "opencode.db"
+CLAUDE_PROJECTS = HOME / ".claude" / "projects"     # Claude Code transcripts (agentrun.py reads timestamps only)
+CODEX_SESSIONS = HOME / ".codex" / "sessions"
 # each app's "Open Recent" list, with full paths (one .sfl4 per bundle id)
 RECENT_DOCS = HOME / "Library" / "Application Support" / "com.apple.sharedfilelist" / "com.apple.LSSharedFileList.ApplicationRecentDocuments"
 DOC_PATHS = SUPPORT / "doc-paths.json"      # file name -> path once matched, kept after macOS forgets it
@@ -28,6 +30,7 @@ BIOME_SYNC_DB = HOME / "Library" / "Biome" / "sync" / "sync.db"
 PHONELOG_SOURCES = [HOME / "Library" / "Mobile Documents" / "iCloud~is~workflow~my~workflows" / "Documents" / "timetrace",
                     HOME / "Library" / "Mobile Documents" / "com~apple~CloudDocs" / "timetrace"]
 PHONELOG_SNAPSHOT = SUPPORT / "phone"           # copy made by the Full Disk Access helper
+AGENT_CACHE = SUPPORT / "agent-activity.json"  # when coding agents were busy, per log file (agentrun.py), safe to delete
 CACHE_DB = SUPPORT / "cache.sqlite"             # classified intervals per day (store.py), safe to delete
 
 

@@ -123,6 +123,7 @@ One file is the single source of truth: `~/Library/Application Support/timetrace
 - `app_defaults`: iPhone/iPad apps by bundle id.
 - `duration_rules`: what counts as one sitting, and how long is “long”.
 - `afk_grace` (optional): e.g. `{minutes: 10, subdomains: [Research]}` — for those subdomains, idle stretches shorter than this still count (reading a paper without touching the keyboard). Everything else keeps ActivityWatch's 3-minute AFK cut.
+- `agent_activity` (default `true`): mark each interval with whether Claude Code, Codex or opencode was working at the time, read from their local logs (`~/.claude/projects`, `~/.codex/sessions`, opencode's database; timestamps only, never prompts or replies). Group by it with `timetrace summary --group-by evaluation,agent`; the dashboard shows the share of each evaluation spent with an agent running — leisure there is mostly waiting on an agent. Set `false` to turn it off.
 - `timetrace config import categories.yaml` adopts an existing file; `timetrace config reset --lang en` starts over from the library.
 - Optional: `timetrace sync-aw --apply` mirrors your domain tree into ActivityWatch's own categories (with a backup of its settings).
 

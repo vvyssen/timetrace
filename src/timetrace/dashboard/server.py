@@ -19,7 +19,7 @@ from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, config, intervals as I, lan, onboarding, paths, phonelog, rhythm, services, settings, store
+from .. import __version__, agentrun, config, intervals as I, lan, onboarding, paths, phonelog, rhythm, services, settings, store
 
 TOKEN = secrets.token_urlsafe(24)
 STATIC = {"/favicon.png", "/apple-touch-icon.png", "/icon-512.png", "/manifest.webmanifest", "/i18n.js", "/app.js"}
@@ -133,6 +133,8 @@ def build(params):
     dom = collections.defaultdict(lambda: {"evals": evals_dict(order), "subs": collections.defaultdict(lambda: evals_dict(order))})
     proj = collections.defaultdict(lambda: {"evals": evals_dict(order), "devices": set()})
     apps = collections.defaultdict(lambda: {"evals": evals_dict(order), "domain": "", "project": ""})
+    agent_on = agentrun.labels(cfg)[0]
+    by_eval_agent = evals_dict(order)  # the part of each evaluation spent while a coding agent was working
     for r in rows:
         ev = r["evaluation"] if r["evaluation"] in by_eval else u
         clipped = 0.0
@@ -150,6 +152,8 @@ def build(params):
             continue
         total += clipped
         by_eval[ev] += clipped
+        if r.get("agent") == agent_on:
+            by_eval_agent[ev] += clipped
         by_dev[lane(r)][ev] += clipped
         dm = dom[r["domain"]]
         dm["evals"][ev] += clipped
@@ -178,7 +182,7 @@ def build(params):
                                  "evaluation": r["evaluation"], "rule": r.get("duration_rule") or ""})
     return {"meta": meta(), "range": {"key": rng, "start": start.isoformat(), "end": end.isoformat(), "days": len(days)},
             "device": params.get("device", "all"), "split": params.get("split") == "1", "generated_at": datetime.now(I.LOCAL).isoformat(),
-            "total": total, "by_eval": by_eval, "by_device": dict(sorted(by_dev.items(), key=lambda kv: lane_rank(kv[0]))),
+            "total": total, "by_eval": by_eval, "by_eval_agent": by_eval_agent if agentrun.enabled(cfg) else None, "by_device": dict(sorted(by_dev.items(), key=lambda kv: lane_rank(kv[0]))),
             "daily": [{"date": k, "evals": v} for k, v in days.items()],
             "hourly": [{"hour": h, "evals": v} for h, v in enumerate(hours)],
             "heat": {"evals": order, "days": [{"date": k, "h": [[round(x) for x in hr] for hr in v]} for k, v in heat.items()]} if heat else None,

@@ -4,10 +4,10 @@ import re
 import sqlite3
 from datetime import datetime, timedelta
 
-from . import classify as C, config, intervals as I
+from . import agentrun, classify as C, config, intervals as I
 
 LOCAL = I.LOCAL
-GROUP_FIELDS = {"domain", "subdomain", "evaluation", "project", "app", "device", "date", "hour", "weekday"}
+GROUP_FIELDS = {"domain", "subdomain", "evaluation", "project", "app", "device", "date", "hour", "weekday", "agent"}
 
 
 def parse_when(s, end=False):
@@ -90,10 +90,10 @@ TIMELINE_FIELDS = ["start", "end", "duration", "device", "app", "context", "doma
 def build_db(ivs):
     conn = sqlite3.connect(":memory:")
     conn.execute("CREATE TABLE intervals (device TEXT, source TEXT, app TEXT, title TEXT, context TEXT, domain TEXT, "
-                 "subdomain TEXT, project TEXT, evaluation TEXT, start TEXT, end TEXT, seconds REAL)")
-    conn.executemany("INSERT INTO intervals VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", [
+                 "subdomain TEXT, project TEXT, evaluation TEXT, start TEXT, end TEXT, seconds REAL, agent TEXT)")
+    conn.executemany("INSERT INTO intervals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", [
         (iv["device"], iv["source"], iv["app"], iv["title"], iv["context"], iv["domain"], iv["subdomain"], iv["project"],
-         iv["evaluation"], iv["start"].isoformat(), iv["end"].isoformat(), round(iv["seconds"], 3)) for iv in ivs])
+         iv["evaluation"], iv["start"].isoformat(), iv["end"].isoformat(), round(iv["seconds"], 3), iv.get("agent", "")) for iv in ivs])
     return conn
 
 
@@ -130,6 +130,7 @@ def schema():
             "evaluation": " / ".join(f"{n} ({cfg['evaluation_roles'].get(n, '-')})" for n in ev),
             "start": "ISO8601 UTC", "end": "ISO8601 UTC",
             "seconds": "active seconds (Mac: trimmed by AFK)",
+            "agent": " / ".join(agentrun.labels(cfg)) + " — whether Claude Code / Codex / opencode was working at the time (from their local logs)",
         },
         "buckets": buckets,
         "timezone": str(LOCAL),

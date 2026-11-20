@@ -23,6 +23,10 @@ def tt(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "OPENCODE_DB", tmp_path / "opencode.db")
     monkeypatch.setattr(paths, "RECENT_DOCS", tmp_path / "recent")
     monkeypatch.setattr(paths, "PHONELOG_SOURCES", [tmp_path / "icloud" / "timetrace"])  # never the real iCloud Drive
+    monkeypatch.setattr(paths, "CLAUDE_PROJECTS", tmp_path / "claude")  # never the real agent logs
+    monkeypatch.setattr(paths, "CODEX_SESSIONS", tmp_path / "codex")
+    import timetrace.agentrun as agentrun
+    agentrun._mem.update(at=0.0, spans=None)
     config._cache.update(mtime=None, cfg=None)
     config.init(lang="zh")
     return {"paths": paths, "config": config, "C": classify, "O": onboarding, "settings": settings, "tmp": tmp_path}
@@ -594,3 +598,48 @@ def test_afk_grace_only_lengthens_the_chosen_subdomains(tt, monkeypatch):
     assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (40, 55)
     rows = I.compute_range(T0, T0 + dt.timedelta(hours=2), {**cfg, "afk_grace": {"minutes": 10, "subdomains": ["科研"]}})
     assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (45, 55)  # 5-min idle bridged, 15-min idle still out; games untouched
+
+
+def _claude_lines(events):
+    out = []
+    for kind, minute in events:
+        ts = (T0 + dt.timedelta(minutes=minute)).isoformat().replace("+00:00", "Z")
+        if kind == "req":
+            out.append('{"type":"api-request","sessionId":"s","id":"r","timestamp":"%s","version":"x"}' % ts)
+        elif kind == "prompt":
+            out.append('{"parentUuid":null,"isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":"hi"},"uuid":"u","timestamp":"%s"}' % ts)
+        else:  # tool result: part of the run, not a new prompt
+            out.append('{"parentUuid":"a","isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"ok"}]},"uuid":"v","timestamp":"%s"}' % ts)
+    return "".join(l + "\n" for l in out)
+
+
+def test_agent_runs_come_from_claude_and_codex_logs_and_split_intervals(tt):
+    import timetrace.agentrun as A
+    paths = tt["paths"]
+    f = paths.CLAUDE_PROJECTS / "proj" / "s.jsonl"
+    f.parent.mkdir(parents=True)
+    # run 1: prompt at 0, steps until 10; you answer at 40 (the idle 10-40 is not a run); run 2: 40-50
+    f.write_text(_claude_lines([("prompt", 0), ("req", 0), ("tool", 4), ("req", 5), ("req", 10), ("prompt", 40), ("req", 40)]))
+    since = (T0 - dt.timedelta(hours=1)).timestamp()
+    t0 = T0.timestamp()
+    sp = A.busy_spans(since)
+    assert [[round((a - t0) / 60, 1), round((b - t0) / 60, 1)] for a, b in sp][0] == [0.0, 10.5]
+    with open(f, "a") as fh:  # appended later: parsed incrementally, the open run continues
+        fh.write(_claude_lines([("req", 45), ("req", 50)]))
+    A._mem.update(at=0.0, spans=None)
+    sp = A.busy_spans(since)
+    assert [[round((a - t0) / 60, 1), round((b - t0) / 60, 1)] for a, b in sp] == [[0.0, 10.5], [40.0, 50.5]]
+    c = paths.CODEX_SESSIONS / "2026" / "11" / "05" / "r.jsonl"
+    c.parent.mkdir(parents=True)
+    ts = lambda m: (T0 + dt.timedelta(minutes=m)).isoformat().replace("+00:00", "Z")
+    c.write_text('{"timestamp":"%s","type":"event_msg","payload":{"type":"task_started"}}\n'
+                 '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_complete"}}\n' % (ts(70), ts(80)))
+    A._mem.update(at=0.0, spans=None)
+    assert len(A.busy_spans(since)) == 3
+    # an iPhone video from minute 5 to 20 is cut where run 1 ends; seconds are shared by wall time
+    r = row(5, 15, subdomain="内容信息流", project="哔哩哔哩", ev="消遣")
+    out = A.mark([r], T0)
+    on, off = A.labels()
+    assert [(x["agent"], round(x["seconds"])) for x in out] == [(on, 330), (off, 570)]
+    tt["config"].get()["agent_activity"] = False
+    assert [x["agent"] for x in A.mark([row(5, 15)], T0)] == [off]

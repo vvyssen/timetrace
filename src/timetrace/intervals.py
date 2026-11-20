@@ -2,7 +2,7 @@
 import datetime as dt
 from datetime import timedelta
 
-from . import aw, classify as C, config
+from . import agentrun, aw, classify as C, config
 
 LOCAL = dt.datetime.now().astimezone().tzinfo
 SCREENTIME_CLIENT = "aw-import-screentime"
@@ -51,8 +51,8 @@ def _utc(t):
 
 
 def fetch_intervals(start, end, device="all", cfg=None):
-    """Classified intervals of every device (or one) in [start, end), with the duration rules applied.
-    Fresh dicts each call: callers may change them."""
+    """Classified intervals of every device (or one) in [start, end), with the duration rules applied and
+    `agent` set (was a coding agent working at the time). Fresh dicts each call: callers may change them."""
     cfg = cfg or config.get()
     from . import demo, store
     if demo.ON:
@@ -60,7 +60,7 @@ def fetch_intervals(start, end, device="all", cfg=None):
     rows = store.rows(start, end, cfg) if store.enabled() else compute_range(start, end, cfg)
     rows = [r for r in rows if device_match(r["source"], r["device"], device)]
     C.apply_duration_rules(rows, cfg)
-    return rows
+    return agentrun.mark(rows, start, cfg)
 
 
 def compute_range(start, end, cfg):

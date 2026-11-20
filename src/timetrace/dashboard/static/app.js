@@ -213,6 +213,13 @@ const hideCards = ids => ids.forEach(id => { document.getElementById(id).hidden 
 // ---------- overview ----------
 function deviceLabel() { return data.device === "all" ? t("allDevicesShort") : t("onlyDevice", { d: { mac: "Mac", iphone: "iPhone", ipad: "iPad" }[data.device] || data.device.replace(/^name:/, "") }); }
 
+// how much of an evaluation happened while a coding agent was working (e.g. a video while waiting for it)
+function agentLine(e, v) {
+  const a = data.by_eval_agent && data.by_eval_agent[e] || 0;
+  if (!data.by_eval_agent || v <= 0 || a < 60) return null;
+  return el("div", { class: "a", title: t("agentHint"), text: t("agentDuring", { v: fmt(a), p: pct(a, v) }) });
+}
+
 function renderSummary() {
   const c = card("c-summary", t("period"), rangeLabel());
   const total = data.total, days = data.range.days;
@@ -227,7 +234,8 @@ function renderSummary() {
     tiles.append(el("div", { class: "tile" },
       el("div", { class: "k" }, el("span", { class: "sw", style: `background:${col(e)}` }), e),
       el("div", { class: "v", text: fmt(v) }),
-      el("div", { class: "d", text: `${pct(v, total)}${days > 1 ? " · " + t("perDay", { v: fmt(v / days) }) : ""}` })));
+      el("div", { class: "d", text: `${pct(v, total)}${days > 1 ? " · " + t("perDay", { v: fmt(v / days) }) : ""}` }),
+      agentLine(e, v)));
   });
   c.append(el("div", { class: "hero-row" }, hero, tiles));
   const bar = el("div", { class: "segbar", role: "img", "aria-label": EVALS.filter(e => data.by_eval[e] > 0).map(e => `${e} ${pct(data.by_eval[e], total)}`).join(", ") });
