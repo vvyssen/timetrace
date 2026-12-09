@@ -643,3 +643,40 @@ def test_agent_runs_come_from_claude_and_codex_logs_and_split_intervals(tt):
     assert [(x["agent"], round(x["seconds"])) for x in out] == [(on, 330), (off, 570)]
     tt["config"].get()["agent_activity"] = False
     assert [x["agent"] for x in A.mark([row(5, 15)], T0)] == [off]
+
+
+def test_context_inherit_borrows_the_project_around_title_less_windows(tt):
+    C = tt["C"]
+
+    def mac(a, b, app, rule, domain, subdomain, project, ev="提升"):
+        s, e = T0 + dt.timedelta(minutes=a), T0 + dt.timedelta(minutes=b)
+        return {"source": "mac", "device": "Mac", "app": app, "rule": rule, "domain": domain, "subdomain": subdomain,
+                "project": project, "evaluation": ev, "start": s, "end": e, "seconds": (e - s).total_seconds()}
+
+    rows = [
+        mac(0, 30, "Texifier", "texifier", "学习", "科研", "paper"),
+        mac(30, 40, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),       # after 30 min of paper → research
+        mac(40, 45, "明日方舟", "game", "休闲", "游戏", "明日方舟", "消遣"),               # leisure never donates
+        mac(190, 200, "Terminal", "work-wup", "工作", "创业", "WUP", "创造"),
+        mac(200, 210, "Terminal", "terminal-wissen", "生活", "个人项目", "个人项目", "创造"),  # 10 min WUP vs 5 min paper → WUP
+        mac(210, 215, "Preview", "research-docs", "学习", "科研", "paper"),
+        mac(300, 310, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),     # nothing around: unchanged
+        mac(400, 410, "Terminal", "work-wup", "工作", "创业", "WUP", "创造"),
+        mac(410, 420, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),     # 10 vs 10 min: no majority
+        mac(420, 430, "Texifier", "texifier", "学习", "科研", "paper"),
+    ]
+    cfg = {**tt["config"].get(), "context_inherit": {"rules": ["user-app-Claude", "terminal-wissen"], "window_minutes": 20,
+                                                       "min_share": 0.6, "from_domains": ["学习", "工作"]}}
+    C.inherit_context(rows, cfg)
+    got = [(r["app"], r["subdomain"], r["project"], r["rule"]) for r in rows if r["rule"].startswith(("user-app", "terminal-wissen"))]
+    assert got == [("Claude", "科研", "paper", "user-app-Claude>context"),
+                   ("Terminal", "创业", "WUP", "terminal-wissen>context"),
+                   ("Claude", "创业", "Claude", "user-app-Claude"),
+                   ("Claude", "创业", "Claude", "user-app-Claude")]
+    assert rows[0]["rule"] == "texifier" and rows[2]["subdomain"] == "游戏"
+    # off unless configured
+    plain = [mac(0, 30, "Texifier", "texifier", "学习", "科研", "paper"),
+             mac(30, 40, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造")]
+    C.inherit_context(plain, {k: v for k, v in tt["config"].get().items() if k != "context_inherit"})
+    assert (plain[1]["subdomain"], plain[1]["rule"]) == ("创业", "user-app-Claude")
+

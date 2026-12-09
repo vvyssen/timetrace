@@ -297,6 +297,75 @@ def classify_mac_at(app, title, start, end, cfg=None):
     return {**alt, "rule": f"{OPENCODE_GENERIC_RULE}>{alt['rule']}"}
 
 
+# ---- context: some windows never say what the work is (the Claude desktop app is always titled "Claude",
+# a shell is titled with your user name). With `context_inherit` set, such intervals take the project that
+# dominated the Mac in the minutes around them, so a chat about a paper counts as research. ----------------
+CONTEXT_SUFFIX = "context"
+
+
+def inherit_context(rows, cfg=None):
+    """Reclassify intervals matched by the rules listed in cfg["context_inherit"]["rules"] from their
+    neighbours on the same Mac: within window_minutes before and after, the (domain, subdomain) holding at
+    least min_share of the qualifying seconds wins, with its biggest project. Neighbours qualify when their
+    domain is in from_domains or their subdomain in from_subdomains (any categorized interval if neither is
+    set) and they were not themselves matched by one of those rules. Without a clear majority nothing
+    changes. rows: dicts as fetch_intervals builds them; mutated in place and returned."""
+    cfg = cfg or config.get()
+    ci = cfg.get("context_inherit") or {}
+    rules = set(ci.get("rules") or [])
+    if not rules or not rows:
+        return rows
+    win = dt.timedelta(minutes=float(ci.get("window_minutes", 20)))
+    need = float(ci.get("min_share", 0.6))
+    doms, subs = set(ci.get("from_domains") or []), set(ci.get("from_subdomains") or [])
+    u = cfg.get("uncategorized")
+
+    def donor(r):
+        if r.get("rule") in rules:
+            return False
+        if doms or subs:
+            return r.get("domain") in doms or r.get("subdomain") in subs
+        return r.get("domain") not in (u, "", None)
+
+    by_dev = collections.defaultdict(list)
+    for r in rows:
+        if r.get("source") == "mac":
+            by_dev[r.get("device")].append(r)
+    for items in by_dev.values():
+        takers = [r for r in items if r.get("rule") in rules]
+        if not takers:
+            continue
+        givers = sorted((r for r in items if donor(r)), key=lambda r: r["start"])
+        if not givers:
+            continue
+        starts = [g["start"] for g in givers]
+        longest = max(g["end"] - g["start"] for g in givers)
+        fixed = []
+        for r in takers:
+            lo, hi = r["start"] - win, r["end"] + win
+            i, j = bisect.bisect_left(starts, lo - longest), bisect.bisect_right(starts, hi)
+            groups = collections.Counter()
+            projects = collections.defaultdict(collections.Counter)
+            for g in givers[i:j]:
+                ov = (min(g["end"], hi) - max(g["start"], lo)).total_seconds()
+                if ov <= 0:
+                    continue
+                key = (g.get("domain"), g.get("subdomain"))
+                groups[key] += ov
+                projects[key][(g.get("project"), g.get("evaluation"))] += ov
+            if not groups:
+                continue
+            key, top = groups.most_common(1)[0]
+            if top / sum(groups.values()) < need:
+                continue
+            (project, evaluation), _ = projects[key].most_common(1)[0]
+            fixed.append((r, key, project, evaluation))
+        for r, (domain, subdomain), project, evaluation in fixed:  # decide all first: takers never feed each other
+            r.update(domain=domain, subdomain=subdomain, project=project, evaluation=evaluation,
+                     rule=f"{r.get('rule')}>{CONTEXT_SUFFIX}")
+    return rows
+
+
 def apply_duration_rules(rows, cfg=None):
     """Re-evaluate whole sittings by how long they lasted (config `duration_rules`).
 

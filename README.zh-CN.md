@@ -128,6 +128,7 @@ MCP 工具有：`summary`、`timeline`、`rhythm`、`query`、`schema`、`taxono
 - `app_defaults`：iPhone/iPad 应用，按 bundle id 归类。
 - `duration_rules`：怎样算「一次」使用，以及多久算「久」。
 - `afk_grace`（可选）：如 `{minutes: 10, subdomains: [科研]}`——这些子领域里，短于该时长的无操作仍计入（读论文不碰键盘）；其他类别照旧按 ActivityWatch 的 3 分钟空闲扣除。
+- `context_inherit`（可选）：有些窗口的标题从不说明在做什么——Claude 桌面端永远只叫「Claude」，终端标题是用户名。设置后，这些窗口按前后时间段的主导项目归类。例如 `{rules: [user-app-Claude, terminal-wissen], window_minutes: 20, min_share: 0.6, from_domains: [学习, 工作]}`：被这些规则命中的时段，看前后各 20 分钟；若某个子领域占到合格时长（`from_domains` / `from_subdomains` 里的、且不是列表中规则命中的时段）的 60% 以上，就归到它时长最多的项目，否则保持原分类。改判过的时段 `rule` 以 `>context` 结尾。
 - `agent_activity`（默认 `true`）：给每段时间标上当时 Claude Code / Codex / opencode 是否在工作，读它们的本地日志（`~/.claude/projects`、`~/.codex/sessions`、opencode 数据库；只看时间，不读提问和回复）。可用 `timetrace summary --group-by evaluation,agent` 分组；看板在每类评价下显示其中有多少是 Agent 在跑——消遣里的这部分多半是在等 Agent。设为 `false` 关闭。
 - `timetrace config import categories.yaml`：直接采用一个现有的规则文件。`timetrace config reset --lang zh`：从内置规则库重新生成。
 - 可选：`timetrace sync-aw --apply` 把领域树同步到 ActivityWatch 自己的分类里，会先备份它原来的设置。

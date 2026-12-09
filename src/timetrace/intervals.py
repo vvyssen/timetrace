@@ -59,6 +59,7 @@ def fetch_intervals(start, end, device="all", cfg=None):
         return demo.intervals(start, end, device, cfg)
     rows = store.rows(start, end, cfg) if store.enabled() else compute_range(start, end, cfg)
     rows = [r for r in rows if device_match(r["source"], r["device"], device)]
+    C.inherit_context(rows, cfg)  # before duration rules: those depend on the subdomain
     C.apply_duration_rules(rows, cfg)
     return agentrun.mark(rows, start, cfg)
 
