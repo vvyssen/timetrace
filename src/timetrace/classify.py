@@ -1,7 +1,9 @@
 """Turn raw ActivityWatch events into 领域 / 子领域 / 项目 / 评价 (domain / subdomain / project / evaluation)."""
 import bisect
 import collections
+import contextlib
 import datetime as dt
+import functools
 import json
 import os
 import plistlib
@@ -38,6 +40,7 @@ def fmt_dur(sec):
     return f"{s}s"
 
 
+@functools.lru_cache(maxsize=50_000)  # the same few thousand titles come back all the time
 def clean_title(t):
     t = t or ""
     t = re.sub(r"\s*[—–-]\s*\d+\s*[×x]\s*\d+\s*$", "", t)
@@ -46,6 +49,7 @@ def clean_title(t):
     return re.sub(r"\s+", " ", t).strip(" —–-|")
 
 
+@functools.lru_cache(maxsize=50_000)
 def context_key(app, title):
     """A stable 'what was this window about' key: project dir for terminals, file for editors."""
     t = clean_title(title)
@@ -88,7 +92,22 @@ def classify_ios(bundle, name, cfg=None):
 ANY_TITLE = ("", ".", ".*")
 
 
+_mcache = {"cfg": None, "hits": {}}
+
+
 def _match(app, title, cfg):
+    """First matching rule; memoized per config object (a new config dict means new rules)."""
+    if _mcache["cfg"] is not cfg:
+        _mcache.update(cfg=cfg, hits={})
+    key = (app, title)
+    if key not in _mcache["hits"]:
+        if len(_mcache["hits"]) > 100_000:
+            _mcache["hits"].clear()
+        _mcache["hits"][key] = _match_uncached(app, title, cfg)
+    return _mcache["hits"][key]
+
+
+def _match_uncached(app, title, cfg):
     for r in cfg["mac_rules"]:
         apps = r.get("apps", [])
         if "*" not in apps and app not in apps:
@@ -125,15 +144,19 @@ def _opencode_load(lo_ms, hi_ms):
     times, dirs = [], []
     if paths.OPENCODE_DB.exists():
         try:
-            con = sqlite3.connect(f"file:{paths.OPENCODE_DB}?mode=ro", uri=True, timeout=2)
-            rows = con.execute(
-                "select m.time_created, s.directory from message m join session s on s.id = m.session_id "
-                "where m.time_created between ? and ? order by m.time_created", (lo_ms, hi_ms)).fetchall()
-            con.close()
+            with contextlib.closing(sqlite3.connect(f"file:{paths.OPENCODE_DB}?mode=ro", uri=True, timeout=2)) as con:
+                rows = con.execute(
+                    "select m.time_created, s.directory from message m join session s on s.id = m.session_id "
+                    "where m.time_created between ? and ? order by m.time_created", (lo_ms, hi_ms)).fetchall()
             times, dirs = [r[0] for r in rows], [r[1] for r in rows]
         except Exception:
             pass  # locked / schema change: leave the window unresolved
     _oc.update(lo=lo_ms, hi=hi_ms, times=times, dirs=dirs)
+
+
+def opencode_prefetch(start, end, lead=1800, lag=900):
+    """Load opencode's message times for a whole range at once (instead of growing it event by event)."""
+    _opencode_load(int(start.timestamp() * 1000) - lead * 1000, int(end.timestamp() * 1000) + lag * 1000)
 
 
 def opencode_dir_at(start, end, lead=1800, lag=900):
@@ -141,8 +164,9 @@ def opencode_dir_at(start, end, lead=1800, lag=900):
     long answer can mean 10-20 minutes without a new message."""
     lo = int(start.timestamp() * 1000) - lead * 1000
     hi = int(end.timestamp() * 1000) + lag * 1000
-    day = 86_400_000  # on a miss, load ±2 days around the union so long queries reload rarely
-    _opencode_load(min(lo, _oc["lo"] or lo) - 2 * day, max(hi, _oc["hi"] or hi) + 2 * day)
+    day = 86_400_000
+    if _oc["lo"] is None or lo < _oc["lo"] or hi > _oc["hi"]:  # on a miss only: load ±2 days around the union
+        _opencode_load(min(lo, _oc["lo"] or lo) - 2 * day, max(hi, _oc["hi"] or hi) + 2 * day)
     i, j = bisect.bisect_left(_oc["times"], lo), bisect.bisect_right(_oc["times"], hi)
     if i >= j:
         return None
@@ -273,6 +297,75 @@ def classify_mac_at(app, title, start, end, cfg=None):
     return {**alt, "rule": f"{OPENCODE_GENERIC_RULE}>{alt['rule']}"}
 
 
+# ---- context: some windows never say what the work is (the Claude desktop app is always titled "Claude",
+# a shell is titled with your user name). With `context_inherit` set, such intervals take the project that
+# dominated the Mac in the minutes around them, so a chat about a paper counts as research. ----------------
+CONTEXT_SUFFIX = "context"
+
+
+def inherit_context(rows, cfg=None):
+    """Reclassify intervals matched by the rules listed in cfg["context_inherit"]["rules"] from their
+    neighbours on the same Mac: within window_minutes before and after, the (domain, subdomain) holding at
+    least min_share of the qualifying seconds wins, with its biggest project. Neighbours qualify when their
+    domain is in from_domains or their subdomain in from_subdomains (any categorized interval if neither is
+    set) and they were not themselves matched by one of those rules. Without a clear majority nothing
+    changes. rows: dicts as fetch_intervals builds them; mutated in place and returned."""
+    cfg = cfg or config.get()
+    ci = cfg.get("context_inherit") or {}
+    rules = set(ci.get("rules") or [])
+    if not rules or not rows:
+        return rows
+    win = dt.timedelta(minutes=float(ci.get("window_minutes", 20)))
+    need = float(ci.get("min_share", 0.6))
+    doms, subs = set(ci.get("from_domains") or []), set(ci.get("from_subdomains") or [])
+    u = cfg.get("uncategorized")
+
+    def donor(r):
+        if r.get("rule") in rules:
+            return False
+        if doms or subs:
+            return r.get("domain") in doms or r.get("subdomain") in subs
+        return r.get("domain") not in (u, "", None)
+
+    by_dev = collections.defaultdict(list)
+    for r in rows:
+        if r.get("source") == "mac":
+            by_dev[r.get("device")].append(r)
+    for items in by_dev.values():
+        takers = [r for r in items if r.get("rule") in rules]
+        if not takers:
+            continue
+        givers = sorted((r for r in items if donor(r)), key=lambda r: r["start"])
+        if not givers:
+            continue
+        starts = [g["start"] for g in givers]
+        longest = max(g["end"] - g["start"] for g in givers)
+        fixed = []
+        for r in takers:
+            lo, hi = r["start"] - win, r["end"] + win
+            i, j = bisect.bisect_left(starts, lo - longest), bisect.bisect_right(starts, hi)
+            groups = collections.Counter()
+            projects = collections.defaultdict(collections.Counter)
+            for g in givers[i:j]:
+                ov = (min(g["end"], hi) - max(g["start"], lo)).total_seconds()
+                if ov <= 0:
+                    continue
+                key = (g.get("domain"), g.get("subdomain"))
+                groups[key] += ov
+                projects[key][(g.get("project"), g.get("evaluation"))] += ov
+            if not groups:
+                continue
+            key, top = groups.most_common(1)[0]
+            if top / sum(groups.values()) < need:
+                continue
+            (project, evaluation), _ = projects[key].most_common(1)[0]
+            fixed.append((r, key, project, evaluation))
+        for r, (domain, subdomain), project, evaluation in fixed:  # decide all first: takers never feed each other
+            r.update(domain=domain, subdomain=subdomain, project=project, evaluation=evaluation,
+                     rule=f"{r.get('rule')}>{CONTEXT_SUFFIX}")
+    return rows
+
+
 def apply_duration_rules(rows, cfg=None):
     """Re-evaluate whole sittings by how long they lasted (config `duration_rules`).
 
@@ -333,3 +426,40 @@ def overlap_seconds(a, b, intervals):
         if hi > lo:
             total += (hi - lo).total_seconds()
     return total
+
+
+class Spans:
+    """Sorted, merged (start, end) spans with fast overlap queries."""
+
+    def __init__(self, intervals):
+        merged = []
+        for s, e in sorted(intervals):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        self.spans = merged
+        self.ends = [e for _, e in merged]
+
+    def __bool__(self):
+        return bool(self.spans)
+
+    def bridged(self, max_gap_seconds):
+        """The same spans with every gap shorter than max_gap_seconds filled in — what an AFK
+        timeout of that length would have reported (aw-watcher-afk dates AFK back to the last input)."""
+        out = Spans([])
+        for s, e in self.spans:
+            if out.spans and (s - out.spans[-1][1]).total_seconds() < max_gap_seconds:
+                out.spans[-1][1] = max(out.spans[-1][1], e)
+            else:
+                out.spans.append([s, e])
+        out.ends = [e for _, e in out.spans]
+        return out
+
+    def overlap(self, a, b):
+        total, i = 0.0, bisect.bisect_right(self.ends, a)
+        while i < len(self.spans) and self.spans[i][0] < b:
+            s, e = self.spans[i]
+            total += (min(b, e) - max(a, s)).total_seconds()
+            i += 1
+        return total

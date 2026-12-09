@@ -22,6 +22,11 @@ def tt(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "system_lang", lambda: "zh")
     monkeypatch.setattr(paths, "OPENCODE_DB", tmp_path / "opencode.db")
     monkeypatch.setattr(paths, "RECENT_DOCS", tmp_path / "recent")
+    monkeypatch.setattr(paths, "PHONELOG_SOURCES", [tmp_path / "icloud" / "timetrace"])  # never the real iCloud Drive
+    monkeypatch.setattr(paths, "CLAUDE_PROJECTS", tmp_path / "claude")  # never the real agent logs
+    monkeypatch.setattr(paths, "CODEX_SESSIONS", tmp_path / "codex")
+    import timetrace.agentrun as agentrun
+    agentrun._mem.update(at=0.0, spans=None)
     config._cache.update(mtime=None, cfg=None)
     config.init(lang="zh")
     return {"paths": paths, "config": config, "C": classify, "O": onboarding, "settings": settings, "tmp": tmp_path}
@@ -345,3 +350,347 @@ def test_reset_rules_backs_up_then_restores_defaults(srv):
     assert res["backup"] and "新子领域" in open(res["backup"], encoding="utf-8").read()
     config._cache.update(mtime=None, cfg=None)
     assert "新子领域" not in config.get()["domains"]["工作"]
+
+
+# ---- rhythm: waking days, focus, pickups ---------------------------------------------------------
+D0 = dt.datetime(2026, 11, 2, 0, 0, tzinfo=dt.timezone.utc)
+
+
+def use(h0, minutes, source="ios", app="微信", ev="保值", domain="社交", sub="即时通讯", project=None, device=None):
+    s = D0 + dt.timedelta(hours=h0)
+    return {"source": source, "device": device or ("Mac" if source == "mac" else "iPhone"), "app": app, "evaluation": ev,
+            "domain": domain, "subdomain": sub, "project": project or app,
+            "start": s, "end": s + dt.timedelta(minutes=minutes), "seconds": minutes * 60}
+
+
+def awake_day(h0, h1, step=0.5):
+    """Some use every `step` hours between h0 and h1 (hours from D0), alternating Mac and phone."""
+    out, h = [], h0
+    while h < h1:
+        out.append(use(h, 10, "mac", "Code", "创造", "工作", "开发") if int(h / step) % 2 else use(h, 5))
+        h += step
+    return out
+
+
+def test_sleep_follows_the_data_not_the_clock(tt):
+    import timetrace.rhythm as R
+    # day 1: up 08:00–23:30; day 2: up 10:00 until 05:00 the next morning; day 3: up 14:00 (slept through the morning)
+    d1, d2, d3 = awake_day(8, 23.5), awake_day(34, 53), awake_day(62, 70)
+    sleeps = R.find_sleeps(d1 + d2 + d3)
+    last = lambda rows: max(r["end"] for r in rows)
+    assert [(s["start"], s["end"]) for s in sleeps] == [(last(d1), D0 + dt.timedelta(hours=34)), (last(d2), D0 + dt.timedelta(hours=62))]
+
+
+def test_brief_wakings_stay_inside_the_night_and_naps_do_not_split_the_day(tt):
+    import timetrace.rhythm as R
+    rows = awake_day(8, 23) + [use(26, 0.5, app="时钟"), use(33, 0.3, app="时钟")]   # alarm at 02:00, and again at 09:00
+    rows += awake_day(34, 40) + awake_day(44, 47.5)                                  # a 4-hour nap/outing in the afternoon
+    sleeps = R.find_sleeps(rows)
+    assert len(sleeps) == 1                                                          # the nap is not a second night
+    s = sleeps[0]
+    assert s["end"] == D0 + dt.timedelta(hours=34)                                   # got up after the 09:00 alarm, not at 02:00
+    assert [w["first_app"] for w in s["wakings"]] == ["时钟", "时钟"]
+
+
+def test_pickups_and_interruptions_during_work(tt):
+    import timetrace.rhythm as R
+    roles = {"创造": "create", "提升": "grow", "保值": "keep", "消遣": "leisure"}
+    work = [use(10, 20, "mac", "Code", "创造", "工作", "开发"), use(10 + 23 / 60, 20, "mac", "Code", "创造", "工作", "开发")]
+    phone = [use(10 + 20 / 60, 1), use(10 + 20 / 60 + 1.5 / 60, 0.2, app="淘宝"),   # one pickup (gap < 60 s), opened WeChat first
+             use(12, 0.3)]                                                         # later, not at work
+    pks = R.mark_interruptions(R.pickups(work + phone), work + phone, roles)
+    assert [(p["app"], p["at_work"]) for p in pks] == [("微信", True), ("微信", False)]
+    assert pks[0]["back"] == pytest.approx(3 * 60)                                 # back on the Mac 3 min after picking it up
+
+
+def test_focus_stretches_break_on_long_phone_use(tt):
+    import timetrace.rhythm as R
+    roles = {"创造": "create", "保值": "keep"}
+    mac = [use(9 + k * 10 / 60, 10, "mac", "Code", "创造", "工作", "开发", project="shop") for k in range(6)]  # 09:00–10:00 coding
+    short = R.focus_stretches(mac + [use(9.25, 2)], roles, 300)       # a 2-min look at the phone: still one block
+    assert len(short) == 1 and short[0]["seconds"] == pytest.approx(58 * 60) and short[0]["project"] == "shop"
+    long = R.focus_stretches(mac + [use(9.25, 8)], roles, 300)        # 8 minutes on the phone: two stretches
+    assert [round(b["seconds"] / 60) for b in long] == [15, 37]
+
+
+def test_analyze_groups_by_waking_day_and_serves_the_dashboard(srv, monkeypatch):
+    import timetrace.rhythm as R
+    server, I = srv["server"], srv["I"]
+    tz = I.LOCAL
+    base = dt.datetime.now(tz).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=3)
+    shift = base - D0
+    rows = awake_day(9, 24 + 2) + awake_day(24 + 11, 48 + 1) + awake_day(48 + 10, 48 + 20)  # up past midnight twice
+    for r in rows:
+        r["start"] += shift
+        r["end"] += shift
+    monkeypatch.setattr(I, "fetch_intervals", lambda *a, **k: rows)
+    now = base + dt.timedelta(hours=48 + 20)
+    res = R.analyze(base + dt.timedelta(days=1), base + dt.timedelta(days=2), now=now)
+    (day,) = res["days"]
+    assert day["date"] == (base + dt.timedelta(days=1)).date().isoformat()
+    assert day["wake"].startswith((base + dt.timedelta(hours=35)).date().isoformat()) and day["sleep_min"] > 24 * 60  # fell asleep after midnight
+    assert not day["ongoing"] and day["pickups"]["count"] > 0
+    out = server.build_rhythm({"range": "7d"})
+    assert out["range"]["key"] == "7d" and out["days"][-1]["ongoing"] in (True, False)
+
+
+# ---- iPhone leave / arrive and steps logs ---------------------------------------------------------
+def test_phone_logs_parse_forgivingly(tt):
+    import timetrace.phonelog as P
+    ev = P.parse_places("""leave 2026-11-11T09:30:12+08:00
+arrive 2026-11-11T12:05:40+08:00
+离开 2026年11月11日 18:00
+garbage line
+到达 2026/11/11 18:04
+leave 2026-11-11 20:00
+leave 2026-11-11 21:00
+arrive 2026-11-11 22:30""")
+    assert [k for _, k in ev] == ["leave", "arrive", "leave", "arrive", "leave", "leave", "arrive"]
+    assert ev[0][0].utcoffset() == dt.timedelta(hours=8)
+    away = P.away_intervals(ev)
+    # the 4-minute trip is geofence jitter; the 20:00 leave lost its arrive and is dropped
+    assert [(a.strftime("%H:%M"), b.strftime("%H:%M")) for a, b in away] == [("09:30", "12:05"), ("21:00", "22:30")]
+    now = ev[-1][0] + dt.timedelta(hours=1)
+    assert len(P.away_intervals(ev + [(now - dt.timedelta(minutes=30), "leave")], now)) == 3  # still out
+    steps = P.parse_steps("""2026-11-11T09:00:00+08:00 523
+2026-11-11T10:00:00+08:00 1,204 步
+2026-11-11T10:00:00+08:00 1,300
+2026-11-11T11:05:00+08:00 40
+2026-11-11T11:40:00+08:00 60.0""")
+    assert sorted(steps.values()) == [100, 523, 1300]  # a re-export replaces the hour; raw samples add up
+
+
+def test_time_away_and_walking_are_not_sleep(tt):
+    import timetrace.rhythm as R
+    rows = awake_day(8, 12) + awake_day(16, 23)          # nothing on any device 12:00–16:00
+    assert any(s["end"] == D0 + dt.timedelta(hours=16) for s in R.find_sleeps(rows))  # alone, it looks like a nap...
+    out = [(D0 + dt.timedelta(hours=12, minutes=20), D0 + dt.timedelta(hours=15, minutes=40))]
+    assert not any(s["end"] == D0 + dt.timedelta(hours=16) for s in R.find_sleeps(rows, away=out))  # ...but you were out
+    walk = [D0 + dt.timedelta(hours=13), D0 + dt.timedelta(hours=14)]
+    assert not any(s["end"] == D0 + dt.timedelta(hours=16) for s in R.find_sleeps(rows, moving=walk))
+    night = awake_day(8, 23) + awake_day(31, 40)        # up at 07:00 (first use); steps 06:00–07:00 while getting up
+    (s,) = R.find_sleeps(night, moving=[D0 + dt.timedelta(hours=30)])
+    assert s["end"] == D0 + dt.timedelta(hours=31)      # steps next to device use never move the edge
+    late = awake_day(8, 23) + awake_day(32.5, 40)       # first use only at 08:30, but walking 06:00–07:00
+    (s,) = R.find_sleeps(late, moving=[D0 + dt.timedelta(hours=30)])
+    assert s["end"] == D0 + dt.timedelta(hours=30)      # up by 06:00
+
+
+def test_analyze_reports_trips_and_steps_from_the_phone_logs(srv, monkeypatch):
+    import timetrace.rhythm as R
+    import timetrace.phonelog as P
+    I = srv["I"]
+    base = dt.datetime.now(I.LOCAL).replace(hour=0, minute=0, second=0, microsecond=0) - dt.timedelta(days=3)
+    shift = base - D0
+    rows = awake_day(9, 24 + 1) + awake_day(24 + 10, 48 + 1) + awake_day(48 + 10, 48 + 20)
+    for r in rows:
+        r["start"] += shift
+        r["end"] += shift
+    monkeypatch.setattr(I, "fetch_intervals", lambda *a, **k: rows)
+    folder = P.init()
+    day2 = base + dt.timedelta(days=1)
+    (folder / "places.txt").write_text(f"leave {(day2 + dt.timedelta(hours=13)).isoformat()}\narrive {(day2 + dt.timedelta(hours=15, minutes=30)).isoformat()}\n")
+    (folder / "steps.txt").write_text("".join(f"{(day2 + dt.timedelta(hours=h)).isoformat()} 1000\n" for h in (13, 14)))
+    res = R.analyze(day2, day2 + dt.timedelta(days=1), now=base + dt.timedelta(hours=48 + 20))
+    (day,) = res["days"]
+    assert day["out"]["count"] == 1 and day["out"]["seconds"] == 2.5 * 3600 and day["steps"] == 2000
+    assert res["signals"]["places"] and res["signals"]["steps"]
+    st = P.status()
+    assert st["places"]["entries"] == 2 and st["steps"]["entries"] == 2
+
+
+def test_iphone_shortcuts_are_wired_to_the_phone_logs(tt):
+    import plistlib
+    import timetrace.ishortcuts as S
+    leave = S.build("leave", "zh")
+    assert leave["WFWorkflowName"] == "Timetrace · 离开家"
+    fmt, append = leave["WFWorkflowActions"]
+    assert fmt["WFWorkflowActionParameters"]["WFDateFormatStyle"] == "ISO 8601"
+    p = append["WFWorkflowActionParameters"]
+    assert p["WFFilePath"] == "timetrace/places.txt" and p["WFAppendOnNewLine"] is True
+    text = p["WFInput"]["Value"]
+    assert text["string"] == "leave ￼" and text["attachmentsByRange"]["{6, 1}"]["OutputUUID"] == fmt["WFWorkflowActionParameters"]["UUID"]
+    steps = S.build("steps", "en")["WFWorkflowActions"]
+    ids = [a["WFWorkflowActionIdentifier"].rsplit(".", 2)[-2:] for a in steps]
+    assert ids[0] == ["health", "quantity"] and steps[0]["WFWorkflowActionParameters"]["WFHKSampleFilteringGroupBy"] == "Hour"
+    assert steps[-1]["WFWorkflowActionParameters"]["WFFilePath"] == "timetrace/steps.txt"
+    uuids = {a["WFWorkflowActionParameters"].get("UUID") for a in steps}
+    for a in steps:  # every action output a step refers to exists in the shortcut
+        blob = str(a["WFWorkflowActionParameters"])
+        for ref in __import__("re").findall(r"'OutputUUID': '([0-9A-F-]+)'", blob):
+            assert ref in uuids
+    files = S.make("en", tt["tmp"] / "sc", sign=False)
+    assert len(files) == 3 and plistlib.loads(files[0].read_bytes())["WFWorkflowActions"]
+
+
+# ---- day cache (store.py) -----------------------------------------------------------------------
+def fake_aw(monkeypatch, events_by_bucket, buckets, calls):
+    import timetrace.aw as aw
+
+    def events(bid, start_s, end_s):  # like ActivityWatch: overlapping events, clipped to the range
+        calls.append(bid)
+        lo, hi = dt.datetime.fromisoformat(start_s.replace("Z", "+00:00")), dt.datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+        out = []
+        for e in events_by_bucket.get(bid, []):
+            s = dt.datetime.fromisoformat(e["timestamp"]); en = s + dt.timedelta(seconds=e["duration"])
+            a, b = max(s, lo), min(en, hi)
+            if b > a or (e["duration"] == 0 and lo <= s <= hi):
+                out.append({**e, "timestamp": a.isoformat(), "duration": (b - a).total_seconds()})
+        return out
+    monkeypatch.setattr(aw, "buckets", lambda: buckets)
+    monkeypatch.setattr(aw, "events", events)
+
+
+def test_day_cache_matches_live_computation_and_reuses_finished_days(tt, monkeypatch):
+    import timetrace.intervals as I
+    import timetrace.store as store
+    importlib.reload(store)
+    tz = I.LOCAL
+    d0 = (dt.datetime.now(tz) - dt.timedelta(days=6)).replace(hour=0, minute=0, second=0, microsecond=0)
+    win, afk, ios = [], [], []
+    for k in range(5):
+        day = d0 + dt.timedelta(days=k)
+        win.append({"timestamp": (day + dt.timedelta(hours=9)).isoformat(), "duration": 3600, "data": {"app": "Texifier", "title": "paper.tex"}})
+        win.append({"timestamp": (day + dt.timedelta(hours=23, minutes=30)).isoformat(), "duration": 3600,  # across midnight
+                    "data": {"app": "Texifier", "title": "paper.tex"}})
+        afk.append({"timestamp": (day + dt.timedelta(hours=8)).isoformat(), "duration": 20 * 3600, "data": {"status": "not-afk"}})
+        ios.append({"timestamp": (day + dt.timedelta(hours=12)).isoformat(), "duration": 900, "data": {"app": "com.tencent.xin", "title": "微信"}})
+    buckets = {"w": {"id": "w", "type": "currentwindow", "hostname": "mac"}, "a": {"id": "a", "type": "afkstatus", "hostname": "mac"},
+               "p": {"id": "p", "client": "aw-import-screentime", "hostname": "iPhone"}}
+    calls = []
+    fake_aw(monkeypatch, {"w": win, "a": afk, "p": ios}, buckets, calls)
+    start, end = d0, d0 + dt.timedelta(days=5)
+    tt["settings"].save(precompute=False)
+    live = I.fetch_intervals(start, end)
+    tt["settings"].save(precompute=True)
+    cached = I.fetch_intervals(start, end)
+    total = lambda rows, f: round(sum(r["seconds"] for r in rows if f(r)), 3)
+    assert total(cached, lambda r: True) == total(live, lambda r: True)
+    assert total(cached, lambda r: r["app"] == "微信") == total(live, lambda r: r["app"] == "微信") == 5 * 900
+    calls.clear()
+    again = I.fetch_intervals(start, end)
+    assert total(again, lambda r: True) == total(live, lambda r: True)
+    assert calls == []                                   # finished days come from the cache
+    store._mem.clear()
+    I.fetch_intervals(start, end)
+    assert calls == []                                   # ...and survive a restart (SQLite)
+    cfg = tt["config"].get()
+    tt["O"].apply_tags([{"kind": "mac_app", "app": "Texifier", "domain": "学习", "subdomain": "科研", "evaluation": "提升"}])
+    tt["config"]._cache.update(mtime=None, cfg=None)
+    assert all(r["evaluation"] == "提升" for r in I.fetch_intervals(start, end) if r["app"] == "Texifier")  # new rules: recomputed
+    assert calls
+
+
+def test_store_closes_sqlite_file_descriptors(tt):
+    import os
+    import timetrace.store as store
+    importlib.reload(store)
+    before = len(os.listdir("/dev/fd"))
+    for i in range(40):
+        store._save(f"2026-11-{i % 28 + 1:02d}", {"sig": "s", "computed": 1.0, "final": True, "rows": []})
+        store._has("2026-11-01", "s")
+        store._load("2026-11-01", "s")
+    store.status()
+    store.clear()
+    assert len(os.listdir("/dev/fd")) <= before + 2
+
+
+def test_afk_grace_only_lengthens_the_chosen_subdomains(tt, monkeypatch):
+    import timetrace.intervals as I
+    t = lambda m: (T0 + dt.timedelta(minutes=m)).isoformat()
+    win = [{"timestamp": t(0), "duration": 3600, "data": {"app": "Texifier", "title": "paper.tex"}},
+           {"timestamp": t(60), "duration": 3600, "data": {"app": "明日方舟", "title": "明日方舟"}}]
+    active = [(0, 20), (25, 40), (55, 60), (60, 80), (85, 120)]  # idle 5, 15, 5 min
+    afk = [{"timestamp": t(a), "duration": (b - a) * 60, "data": {"status": "not-afk"}} for a, b in active]
+    buckets = {"w": {"id": "w", "type": "currentwindow", "hostname": "mac"}, "a": {"id": "a", "type": "afkstatus", "hostname": "mac"}}
+    fake_aw(monkeypatch, {"w": win, "a": afk}, buckets, [])
+    tt["O"].apply_tags([{"kind": "mac_app", "app": "Texifier", "domain": "学习", "subdomain": "科研", "evaluation": "提升"}])
+    tt["config"]._cache.update(mtime=None, cfg=None)
+    cfg = tt["config"].get()
+    mins = lambda rows, app: round(sum(r["seconds"] for r in rows if r["app"] == app) / 60)
+    rows = I.compute_range(T0, T0 + dt.timedelta(hours=2), cfg)
+    assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (40, 55)
+    rows = I.compute_range(T0, T0 + dt.timedelta(hours=2), {**cfg, "afk_grace": {"minutes": 10, "subdomains": ["科研"]}})
+    assert (mins(rows, "Texifier"), mins(rows, "明日方舟")) == (45, 55)  # 5-min idle bridged, 15-min idle still out; games untouched
+
+
+def _claude_lines(events):
+    out = []
+    for kind, minute in events:
+        ts = (T0 + dt.timedelta(minutes=minute)).isoformat().replace("+00:00", "Z")
+        if kind == "req":
+            out.append('{"type":"api-request","sessionId":"s","id":"r","timestamp":"%s","version":"x"}' % ts)
+        elif kind == "prompt":
+            out.append('{"parentUuid":null,"isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":"hi"},"uuid":"u","timestamp":"%s"}' % ts)
+        else:  # tool result: part of the run, not a new prompt
+            out.append('{"parentUuid":"a","isSidechain":false,"promptId":"p","type":"user","message":{"role":"user","content":[{"tool_use_id":"t","type":"tool_result","content":"ok"}]},"uuid":"v","timestamp":"%s"}' % ts)
+    return "".join(l + "\n" for l in out)
+
+
+def test_agent_runs_come_from_claude_and_codex_logs_and_split_intervals(tt):
+    import timetrace.agentrun as A
+    paths = tt["paths"]
+    f = paths.CLAUDE_PROJECTS / "proj" / "s.jsonl"
+    f.parent.mkdir(parents=True)
+    # run 1: prompt at 0, steps until 10; you answer at 40 (the idle 10-40 is not a run); run 2: 40-50
+    f.write_text(_claude_lines([("prompt", 0), ("req", 0), ("tool", 4), ("req", 5), ("req", 10), ("prompt", 40), ("req", 40)]))
+    since = (T0 - dt.timedelta(hours=1)).timestamp()
+    t0 = T0.timestamp()
+    sp = A.busy_spans(since)
+    assert [[round((a - t0) / 60, 1), round((b - t0) / 60, 1)] for a, b in sp][0] == [0.0, 10.5]
+    with open(f, "a") as fh:  # appended later: parsed incrementally, the open run continues
+        fh.write(_claude_lines([("req", 45), ("req", 50)]))
+    A._mem.update(at=0.0, spans=None)
+    sp = A.busy_spans(since)
+    assert [[round((a - t0) / 60, 1), round((b - t0) / 60, 1)] for a, b in sp] == [[0.0, 10.5], [40.0, 50.5]]
+    c = paths.CODEX_SESSIONS / "2026" / "11" / "05" / "r.jsonl"
+    c.parent.mkdir(parents=True)
+    ts = lambda m: (T0 + dt.timedelta(minutes=m)).isoformat().replace("+00:00", "Z")
+    c.write_text('{"timestamp":"%s","type":"event_msg","payload":{"type":"task_started"}}\n'
+                 '{"timestamp":"%s","type":"event_msg","payload":{"type":"task_complete"}}\n' % (ts(70), ts(80)))
+    A._mem.update(at=0.0, spans=None)
+    assert len(A.busy_spans(since)) == 3
+    # an iPhone video from minute 5 to 20 is cut where run 1 ends; seconds are shared by wall time
+    r = row(5, 15, subdomain="内容信息流", project="哔哩哔哩", ev="消遣")
+    out = A.mark([r], T0)
+    on, off = A.labels()
+    assert [(x["agent"], round(x["seconds"])) for x in out] == [(on, 330), (off, 570)]
+    tt["config"].get()["agent_activity"] = False
+    assert [x["agent"] for x in A.mark([row(5, 15)], T0)] == [off]
+
+
+def test_context_inherit_borrows_the_project_around_title_less_windows(tt):
+    C = tt["C"]
+
+    def mac(a, b, app, rule, domain, subdomain, project, ev="提升"):
+        s, e = T0 + dt.timedelta(minutes=a), T0 + dt.timedelta(minutes=b)
+        return {"source": "mac", "device": "Mac", "app": app, "rule": rule, "domain": domain, "subdomain": subdomain,
+                "project": project, "evaluation": ev, "start": s, "end": e, "seconds": (e - s).total_seconds()}
+
+    rows = [
+        mac(0, 30, "Texifier", "texifier", "学习", "科研", "paper"),
+        mac(30, 40, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),       # after 30 min of paper → research
+        mac(40, 45, "明日方舟", "game", "休闲", "游戏", "明日方舟", "消遣"),               # leisure never donates
+        mac(190, 200, "Terminal", "work-wup", "工作", "创业", "WUP", "创造"),
+        mac(200, 210, "Terminal", "terminal-wissen", "生活", "个人项目", "个人项目", "创造"),  # 10 min WUP vs 5 min paper → WUP
+        mac(210, 215, "Preview", "research-docs", "学习", "科研", "paper"),
+        mac(300, 310, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),     # nothing around: unchanged
+        mac(400, 410, "Terminal", "work-wup", "工作", "创业", "WUP", "创造"),
+        mac(410, 420, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造"),     # 10 vs 10 min: no majority
+        mac(420, 430, "Texifier", "texifier", "学习", "科研", "paper"),
+    ]
+    cfg = {**tt["config"].get(), "context_inherit": {"rules": ["user-app-Claude", "terminal-wissen"], "window_minutes": 20,
+                                                       "min_share": 0.6, "from_domains": ["学习", "工作"]}}
+    C.inherit_context(rows, cfg)
+    got = [(r["app"], r["subdomain"], r["project"], r["rule"]) for r in rows if r["rule"].startswith(("user-app", "terminal-wissen"))]
+    assert got == [("Claude", "科研", "paper", "user-app-Claude>context"),
+                   ("Terminal", "创业", "WUP", "terminal-wissen>context"),
+                   ("Claude", "创业", "Claude", "user-app-Claude"),
+                   ("Claude", "创业", "Claude", "user-app-Claude")]
+    assert rows[0]["rule"] == "texifier" and rows[2]["subdomain"] == "游戏"
+    # off unless configured
+    plain = [mac(0, 30, "Texifier", "texifier", "学习", "科研", "paper"),
+             mac(30, 40, "Claude", "user-app-Claude", "工作", "创业", "Claude", "创造")]
+    C.inherit_context(plain, {k: v for k, v in tt["config"].get().items() if k != "context_inherit"})
+    assert (plain[1]["subdomain"], plain[1]["rule"]) == ("创业", "user-app-Claude")
+

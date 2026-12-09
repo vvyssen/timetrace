@@ -213,6 +213,13 @@ const hideCards = ids => ids.forEach(id => { document.getElementById(id).hidden 
 // ---------- overview ----------
 function deviceLabel() { return data.device === "all" ? t("allDevicesShort") : t("onlyDevice", { d: { mac: "Mac", iphone: "iPhone", ipad: "iPad" }[data.device] || data.device.replace(/^name:/, "") }); }
 
+// how much of an evaluation happened while a coding agent was working (e.g. a video while waiting for it)
+function agentLine(e, v) {
+  const a = data.by_eval_agent && data.by_eval_agent[e] || 0;
+  if (!data.by_eval_agent || v <= 0 || a < 60) return null;
+  return el("div", { class: "a", title: t("agentHint"), text: t("agentDuring", { v: fmt(a), p: pct(a, v) }) });
+}
+
 function renderSummary() {
   const c = card("c-summary", t("period"), rangeLabel());
   const total = data.total, days = data.range.days;
@@ -227,7 +234,8 @@ function renderSummary() {
     tiles.append(el("div", { class: "tile" },
       el("div", { class: "k" }, el("span", { class: "sw", style: `background:${col(e)}` }), e),
       el("div", { class: "v", text: fmt(v) }),
-      el("div", { class: "d", text: `${pct(v, total)}${days > 1 ? " · " + t("perDay", { v: fmt(v / days) }) : ""}` })));
+      el("div", { class: "d", text: `${pct(v, total)}${days > 1 ? " · " + t("perDay", { v: fmt(v / days) }) : ""}` }),
+      agentLine(e, v)));
   });
   c.append(el("div", { class: "hero-row" }, hero, tiles));
   const bar = el("div", { class: "segbar", role: "img", "aria-label": EVALS.filter(e => data.by_eval[e] > 0).map(e => `${e} ${pct(data.by_eval[e], total)}`).join(", ") });
@@ -457,21 +465,39 @@ function renderTimeline() {
   card("c-timeline", t("timeline"), t("timelineNote"));
   const box = el("div"); c.append(box);
   const lanes = [...new Set(data.timeline.map(s => s.device))].sort(laneRank);
-  const labels = Object.fromEntries(lanes.map(d => { const s = laneLabel(d, true); return [d, s.length > 18 ? s.slice(0, 17) + "…" : s]; }));
+  const t0 = new Date(data.range.start).getTime(), trips = rhythmTrips(t0, t0 + 86400000);
+  if (trips.length) lanes.push(OUT_LANE);  // away from home, from the iPhone's leave / arrive log
+  const labels = Object.fromEntries(lanes.map(d => { const s = d === OUT_LANE ? t("rOutLane") : laneLabel(d, true); return [d, s.length > 18 ? s.slice(0, 17) + "…" : s]; }));
   const W = box.clientWidth || c.clientWidth - 36 || 900, padL = Math.max(56, Math.min(150, 12 + Math.ceil(Math.max(...lanes.map(d => textWidth(labels[d], 12)))))), laneH = 22, gap = 14;
-  const H = lanes.length * (laneH + gap) + 18;
   const day0 = new Date(data.range.start).getTime();
+  const marks = rhythmMarks(day0, day0 + 86400000), padT = marks.length ? 18 : 0;
+  const H = padT + lanes.length * (laneH + gap) + 18;
   const x = v => padL + (v - day0) / 86400000 * (W - padL - 4);
   const svg = sv("svg", { width: W, height: H, role: "img", "aria-label": t("timelineAria") });
   for (let h = 0; h <= 24; h += 2) {
     const xx = x(day0 + h * 3600000);
-    svg.append(sv("line", { x1: xx, x2: xx, y1: 0, y2: H - 18, stroke: "var(--grid)", "stroke-width": 1 }));
+    svg.append(sv("line", { x1: xx, x2: xx, y1: padT, y2: H - 18, stroke: "var(--grid)", "stroke-width": 1 }));
     const lab = sv("text", { x: xx, y: H - 4, "text-anchor": "middle" }); lab.textContent = String(h).padStart(2, "0"); svg.append(lab);
   }
+  let lastLabel = -1e9;
+  marks.forEach(m => {  // getting up / falling asleep, from the rhythm analysis
+    const xx = x(m.v);
+    svg.append(sv("line", { x1: xx, x2: xx, y1: padT - 4, y2: H - 18, stroke: "var(--sleep)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }));
+    const txt = t(m.k, { t: hm(m.v) }), w = textWidth(txt);
+    const anchor = xx + w + 4 > W ? "end" : "start", lx = anchor === "end" ? xx - 4 : xx + 4;
+    if (Math.abs(lx - lastLabel) < w + 8) return;  // too close to the previous label: the line alone is enough
+    lastLabel = lx;
+    const lab = sv("text", { x: lx, y: 11, "text-anchor": anchor }); lab.textContent = txt; lab.style.fill = "var(--ink-2)"; svg.append(lab);
+  });
   lanes.forEach((d, i) => {
-    const y0 = i * (laneH + gap);
+    const y0 = padT + i * (laneH + gap);
     const lab = sv("text", { x: 0, y: y0 + laneH / 2 + 4 }); lab.textContent = labels[d]; lab.style.fill = "var(--ink-2)"; lab.style.fontSize = "12px"; svg.append(lab);
     svg.append(sv("rect", { x: padL, y: y0, width: W - padL - 4, height: laneH, fill: "var(--wash)", rx: 4 }));
+    if (d === OUT_LANE) trips.forEach(([a, b]) => {
+      const r = sv("rect", { x: x(a), y: y0 + 5, width: Math.max(2, x(b) - x(a)), height: laneH - 10, fill: "var(--ink-2)", rx: 3 });
+      hover(r, ev => showTip(ev, `${hm(a)}–${hm(b)} · ${fmt((b - a) / 1000)}`, [[t("rOutLane"), fmt((b - a) / 1000), "var(--ink-2)"]]));
+      svg.append(r);
+    });
     data.timeline.filter(s => s.device === d).forEach(s => {
       const a = new Date(s.start).getTime(), b = new Date(s.end).getTime();
       const xa = x(a), w = Math.max(1.5, x(b) - xa);
@@ -496,9 +522,560 @@ function renderTable() {
   tbl.append(tb); det.append(el("div", { class: "tablewrap" }, tbl)); c.append(det);
 }
 
+// ---------- rhythm: per waking day (getting up -> falling asleep), deep focus and phone pickups ----------
+// Loaded next to /api/data: it reads every device and a margin around the range, so it can take a moment.
+let rh = { q: "", data: null, error: null, loading: false };
+const FOCUS_EVALS = () => EVALS.filter(e => ROLE[e] === "create" || ROLE[e] === "grow");
+const dayStart = date => new Date(date + "T00:00").getTime();
+const relMin = (iso, date) => (new Date(iso).getTime() - dayStart(date)) / 60000;
+function clockAt(m) {  // minutes from the waking day's midnight -> "04:12" / "次日 04:12" / "前一天 23:40"
+  if (m == null || isNaN(m)) return "—";
+  const mm = Math.floor(m + 1e-6), d = Math.floor(mm / 1440), r = ((mm % 1440) + 1440) % 1440;  // floor, like hm()
+  const s = `${String(Math.floor(r / 60)).padStart(2, "0")}:${String(r % 60).padStart(2, "0")}`;
+  return d > 0 ? t("rNextDay", { t: s }) : d < 0 ? t("rPrevDay", { t: s }) : s;
+}
+const clockOf = (iso, date) => iso ? clockAt(relMin(iso, date)) : "—";
+const dayLabel = date => { const d = new Date(date + "T12:00"); return `${date.slice(5).replace("-", "/")} ${weekdayName(d)}`; };
+function rtile(k, v, d, color) {
+  return el("div", { class: "tile" }, el("div", { class: "k" }, color ? el("span", { class: "sw", style: `background:${color}` }) : null, k),
+    el("div", { class: "v", text: v }), d ? el("div", { class: "d", text: d }) : null);
+}
+
+// ---------- 作息与专注 view: one waking day (getting up -> falling asleep) or a range of them ----------
+const RH_CARDS = ["c-rh-sum", "c-rh-time", "c-rh-periods", "c-rh-focus", "c-rh-night", "c-rh-chart"];
+const MKIND = { wake_min: "clock", sleep_min: "clock", slept: "dur", awake: "dur", focus: "dur", longest: "dur", work: "dur", short: "dur",
+  out: "dur", back: "dur", focus_count: "count", pickups: "count", quick: "count", at_work: "count", steps: "steps" };
+function mval(m, v) {
+  if (v == null) return "—";
+  const k = MKIND[m];
+  return k === "clock" ? clockAt(v) : k === "dur" ? fmt(v) : k === "steps" ? stepsFmt(v) : t("rTimes", { n: Math.round(v * 10) / 10 });
+}
+function mdelta(m, v, b) {  // "晚 24m" / "多 3 次" / "持平" — numbers only, no judgement
+  if (v == null || b == null) return null;
+  const d = v - b, a = Math.abs(d), k = MKIND[m];
+  if (k === "clock" ? a < 5 : k === "dur" ? a < 60 : k === "steps" ? a < 100 : a < 0.5) return t("dSame");
+  if (k === "clock") return t(d > 0 ? "dLater" : "dEarlier", { v: fmt(a * 60) });
+  const v2 = k === "dur" ? fmt(a) : k === "steps" ? t("dSteps", { n: stepsFmt(a) }) : t("rTimes", { n: Math.round(a * 10) / 10 });
+  return t(d > 0 ? "dMore" : "dLess", { v: v2 });
+}
+const workLabel = () => FOCUS_EVALS().join("/") || t("rWorkEvals");
+const PLABEL = key => key === "pre" ? t("pPre") : key.includes("-") ? t("pWake", { a: key.split("-")[0], b: key.split("-")[1] }) : t("pClock_" + key);
+// tile: value, then one line per baseline: "近 7 天 12:10 · 晚 24m"
+function ctile(label, m, v, bases, sub) {
+  const lines = bases.map(([name, B]) => {
+    const b = B && B.metrics[m];
+    if (b == null) return null;
+    const dl = mdelta(m, v, b);
+    return el("div", { class: "cmp" }, el("span", { class: "cl", text: name }), el("span", { class: "cb", text: mval(m, b) }), dl ? el("span", { class: "cd", text: dl }) : null);
+  });
+  return el("div", { class: "tile ctile" }, el("div", { class: "k", text: label }), el("div", { class: "v", text: mval(m, v) }),
+    sub ? el("div", { class: "d", text: sub }) : null, ...lines);
+}
+function baseNote(R, single) {
+  const B = R.baseline;
+  if (!B) return "";
+  return single ? t("rhBaseNote", { n7: B.b7.n, n30: B.b30.n, f30: B.b30.n_full }) : t("rhBaseNoteRange", { n: B.b30.n, f: B.b30.n_full });
+}
+
+// ---------- summary panels: 作息 / 专注 / 分心, each = key numbers with colored deltas + a compare chart ----------
+// Up is good (+1), bad (-1) or neither (0, e.g. getting up later): the delta's color says which, its arrow the direction.
+const GOOD_DIR = { bed_min: 0, wake_min: 0, sleep_min: 0, slept: 1, awake: 0, focus: 1, focus_count: 1, longest: 1, work: 1, short: -1,
+  pickups: -1, quick: 0, at_work: -1, back: -1, out: 0, steps: 1 };
+function dbadge(m, v, b, label) {
+  if (v == null || b == null) return null;
+  const d = v - b, a = Math.abs(d), k = MKIND[m];
+  const tipText = t("dTip", { p: label, v: mval(m, b) });
+  if (k === "clock" ? a < 5 : k === "dur" ? a < 60 : k === "steps" ? a < 100 : a < 0.5)
+    return el("span", { class: "dl same", title: tipText }, "≈ ", t("dSameShort"), el("small", { text: label }));
+  const tone = !GOOD_DIR[m] ? "neutral" : Math.sign(d) === GOOD_DIR[m] ? "good" : "bad";
+  const mag = k === "clock" ? t(d > 0 ? "dLaterShort" : "dEarlierShort", { v: fmt(a * 60) }) : k === "dur" ? fmt(a) : k === "steps" ? stepsFmt(a) : String(Math.round(a * 10) / 10);
+  return el("span", { class: `dl ${tone}`, title: tipText }, `${d > 0 ? "▲" : "▼"} ${mag}`, el("small", { text: label }));
+}
+function kpiValue(m, v, valText) {
+  const s = valText ?? mval(m, v), i = s.lastIndexOf(" ");
+  if (MKIND[m] === "clock" && i > 0 && /\d:\d\d/.test(s.slice(i + 1)) && !/\d:\d\d/.test(s.slice(0, i)))  // "次日 05:49" / "05:49 (+1)"
+    return el("div", { class: "v" }, el("small", { text: s.slice(0, i) }), s.slice(i + 1));
+  if (MKIND[m] === "clock" && /\(([+−-]1)\)$/.test(s)) { const [time, tag] = s.split(" "); return el("div", { class: "v" }, time, el("small", { text: " " + tag })); }
+  return el("div", { class: "v", text: s });
+}
+function kpi(label, m, v, bases, valText, sub) {
+  return el("div", { class: "kpi" }, el("div", { class: "l", text: label }), kpiValue(m, v, valText),
+    sub ? el("div", { class: "s", text: sub }) : null,
+    el("div", { class: "dls" }, ...bases.map(([lab, B]) => dbadge(m, v, B && B.metrics[m], lab))));
+}
+// rows: [{label, M (metrics), cur, live}] drawn on one scale; the current row in color, history in grey
+function cmpChart(rows, { lo, hi, ticks, draw, right, aria }) {
+  const box = el("div", { class: "cmpchart" });
+  requestAnimationFrame(() => {
+    const W = box.clientWidth || 300, labW = Math.ceil(Math.max(...rows.map(r => textWidth(r.label)))) + 8;
+    const rightW = Math.ceil(Math.max(0, ...rows.map(r => textWidth(right(r) || "")))) + 8;
+    const rowH = 22, barH = 12, padT = ticks ? 16 : 2, H = padT + rows.length * rowH;
+    const x = v => labW + (Math.min(Math.max(v, lo), hi) - lo) / Math.max(1e-9, hi - lo) * Math.max(10, W - labW - rightW);
+    const svg = sv("svg", { width: W, height: H, role: "img", "aria-label": aria });
+    (ticks || []).forEach(([v, txt, strong]) => {
+      svg.append(sv("line", { x1: x(v), x2: x(v), y1: padT - 3, y2: H, stroke: strong ? "var(--axis)" : "var(--grid)", "stroke-width": 1, "stroke-dasharray": strong ? "3 3" : null }));
+      const lab = sv("text", { x: x(v), y: 10, "text-anchor": "middle" }); lab.textContent = txt; svg.append(lab);
+    });
+    rows.forEach((r, i) => {
+      const y = padT + i * rowH, by = y + (rowH - barH) / 2;
+      const lab = sv("text", { x: 0, y: y + rowH / 2 + 4 }); lab.textContent = r.label; lab.style.fill = r.cur ? "var(--ink)" : "var(--muted)";
+      if (r.cur) lab.style.fontWeight = "600";
+      svg.append(lab);
+      const g = sv("g", { opacity: r.cur ? 1 : 0.45 });
+      draw(g, r, x, by, barH);
+      svg.append(g);
+      const val = right(r);
+      if (val) { const tx = sv("text", { x: W, y: y + rowH / 2 + 4, "text-anchor": "end" }); tx.textContent = val; tx.style.fill = r.cur ? "var(--ink)" : "var(--muted)"; svg.append(tx); }
+    });
+    box.append(svg);
+  });
+  return box;
+}
+const legendRow = items => el("div", { class: "legend mini" }, ...items.map(([color, name]) => el("div", { class: "item" }, el("span", { class: "sw", style: color }), el("span", { text: name }))));
+
+function rhPanels(cur, rows, bases, R, extra) {
+  const M = cur.M, focusBase = col(FOCUS_EVALS()[0] || EVALS[0]);
+  const panel = (title, kpis, chart, legend) => el("div", { class: "rpanel" }, el("h3", { text: title }), el("div", { class: "kpis" }, ...kpis), chart, legend);
+  // 作息: one clock axis, sleep then waking time per row
+  const sleepEnd = r => r.M.sleep_min ?? (r.live ? r.M.wake_min + (r.awake || 0) / 60 : null);
+  const mins = rows.flatMap(r => [r.M.bed_min, r.M.wake_min, sleepEnd(r)]).filter(v => v != null);
+  const lo = Math.floor(Math.min(...mins) / 180) * 180, hi = Math.ceil(Math.max(...mins) / 180) * 180;
+  const ticks = [];
+  for (let m = lo; m <= hi; m += (hi - lo > 1080 ? 360 : 180)) ticks.push([m, String(((m / 60) % 24 + 24) % 24).padStart(2, "0"), ((m % 1440) + 1440) % 1440 === 0]);
+  const sleepChartBox = cmpChart(rows, { lo, hi, ticks, aria: t("pSleep"),
+    draw: (g, r, x, y, h) => {
+      const band = (a, b, fill, dashed) => { if (a == null || b == null || b <= a) return;
+        g.append(sv("rect", { x: x(a), y, width: Math.max(1.5, x(b) - x(a)), height: h, fill, rx: 3, ...(dashed ? { stroke: "var(--axis)", "stroke-dasharray": "3 2" } : {}) })); };
+      band(r.M.bed_min, r.M.wake_min, "var(--sleep)");
+      band(r.M.wake_min, sleepEnd(r), "var(--awake)", r.live && r.M.sleep_min == null);
+    },
+    right: r => r.M.slept != null ? fmt(r.M.slept) : "" });
+  const sleepPanel = panel(t("pSleep"), [
+    kpi(t("rWake"), "wake_min", M.wake_min, bases),
+    kpi(t("rSleep"), "sleep_min", M.sleep_min, bases, M.sleep_min == null && cur.live ? t("rNotYet") : null),
+    kpi(t("rColSlept"), "slept", M.slept, bases),
+  ], sleepChartBox, legendRow([["background:var(--sleep)", t("rLegSleep")], ["background:var(--awake)", t("rLegAwake")]]));
+  // 专注: Create/Grow time split by uninterrupted length
+  const parts = r => { const f = r.M.focus || 0, s = r.M.short || 0, w = r.M.work || 0; return [f, Math.max(0, w - f - s), s]; };
+  const wmax = Math.max(1, ...rows.map(r => r.M.work || 0));
+  const lv = [1, 0.4, 0.04];
+  const focusChart = cmpChart(rows, { lo: 0, hi: wmax, aria: t("pFocus"),
+    draw: (g, r, x, y, h) => { if (r.M.work == null) return; let acc = 0;
+      parts(r).forEach((v, k) => { if (v <= 0) return; const a = x(acc), b = x(acc + v); acc += v;
+        g.append(sv("rect", { x: a, y, width: Math.max(1, b - a - 1), height: h, rx: 2, ...heatAttrs(focusBase, lv[k]) })); }); },
+    right: r => r.M.work != null ? fmt(r.M.work) : "—" });
+  const m = Math.round(R.settings.focus_min / 60), m2 = Math.round(R.settings.mid_min / 60);
+  const focusPanel = panel(t("pFocus"), [
+    kpi(t("rFocus"), "focus", M.focus, bases),
+    kpi(workLabel(), "work", M.work, bases),
+    kpi(t("pShort", { m: m2 }), "short", M.short, bases),
+  ], focusChart, legendRow([[heatSwatch(focusBase, 1), t("rLong", { m })], [heatSwatch(focusBase, 0.4), t("rMid", { a: m2, b: m })], [heatSwatch(focusBase, 0.04), t("rShort", { m: m2 })]]));
+  // 分心: pickups, the part during work darker
+  const pmax = Math.max(1, ...rows.map(r => r.M.pickups || 0));
+  const pickChart = cmpChart(rows, { lo: 0, hi: pmax, aria: t("pDistract"),
+    draw: (g, r, x, y, h) => { if (r.M.pickups == null) return; const w = Math.min(r.M.at_work || 0, r.M.pickups);
+      if (w > 0) g.append(sv("rect", { x: x(0), y, width: Math.max(1, x(w) - x(0) - 1), height: h, rx: 2, fill: "var(--ink-2)" }));
+      if (r.M.pickups > w) g.append(sv("rect", { x: x(w), y, width: Math.max(1, x(r.M.pickups) - x(w)), height: h, rx: 2, fill: "var(--awake)" })); },
+    right: r => r.M.pickups != null ? `${Math.round(r.M.pickups)}${r.M.at_work != null ? " · " + Math.round(r.M.at_work) : ""}` : "—" });
+  const distractPanel = panel(t("pDistract"), [
+    kpi(t("rPickups"), "pickups", M.pickups, bases),
+    kpi(t("rAtWork"), "at_work", M.at_work, bases),
+    kpi(t("pBack"), "back", M.back, bases),
+  ], pickChart, legendRow([["background:var(--ink-2)", t("rAtWork")], ["background:var(--awake)", t("pOtherPickups")]]));
+  const wrap = el("div", { class: "rpanels" }, sleepPanel, focusPanel, distractPanel);
+  if (extra && extra.length) wrap.append(el("div", { class: "rextra" }, ...extra));
+  return wrap;
+}
+
+function renderRhythmView() {
+  hideCards([...OVERVIEW_CARDS, ...RH_CARDS, "c-calendar", "c-setup", "c-pending", "c-phone", "c-settings"]);
+  if (rh.error) { const c = card("c-rh-sum", t("error")); c.append(el("div", { class: "err", text: rh.error })); return; }
+  const R = rh.data;
+  if (!R) { const c = card("c-rh-sum", t("rhythmView"), null); c.append(el("div", { class: "empty", text: t("rLoading") })); return; }
+  if (!R.days.length) { const c = card("c-rh-sum", t("rhythmView"), t("rhNote")); c.append(el("div", { class: "empty", text: t("rNone", { h: Math.round(R.settings.main_sleep / 3600) }) })); return; }
+  const single = ["today", "yesterday", "day"].includes(state.range) && R.days.length === 1;
+  if (single) rhDay(R.days[0], R); else rhRange(R);
+  document.getElementById("updated").textContent = t("updated", { t: hm(R.generated_at) });
+}
+
+function rhDay(d, R) {
+  const B = R.baseline;
+  const title = d.sleep ? t("rhDayTitle", { d: dayLabel(d.date), w: clockOf(d.wake, d.date), s: clockOf(d.sleep, d.date) })
+    : t("rhDayTitleUp", { d: dayLabel(d.date), w: clockOf(d.wake, d.date) });
+  const c = card("c-rh-sum", title, `${t("rhNote")} ${baseNote(R, true)}`);
+  const M = d.metrics;
+  const rows = [{ label: t("pThisDay"), M, cur: true, live: d.ongoing, awake: d.awake }];
+  if (B) rows.push({ label: t("cmp7"), M: B.b7.metrics }, { label: t("cmp30"), M: B.b30.metrics });
+  const short = [[t("b7Short"), B && B.b7], [t("b30Short"), B && B.b30]].filter(x => x[1]);
+  const extra = [M.out != null ? kpi(t("rOut"), "out", M.out, short, null, d.out ? t("rOutN", { n: d.out.count }) : null) : null,
+    M.steps != null ? kpi(t("rSteps"), "steps", M.steps, short) : null].filter(Boolean);
+  c.append(rhPanels({ M, live: d.ongoing }, rows, short, R, extra));
+  rhTrends(c, R, [d]);
+  rhTimeline(d, R);
+  rhPeriods(d.periods, B ? B.b30 : null, R, true);
+  rhFocus(d, R);
+  rhNight(d, R);
+}
+
+function rhRange(R) {
+  const B = R.baseline, S = R.summary, days = R.days, sel = B ? B.metrics : {};
+  const c = card("c-rh-sum", t("rhRangeTitle", { n: days.length }), `${t("rhNoteRange")} ${baseNote(R, false)}`);
+  const rows = [{ label: t("pTheseDays", { n: days.length }), M: sel, cur: true }];
+  if (B) rows.push({ label: t("cmpPrev30"), M: B.b30.metrics });
+  const short = B ? [[t("bPrevShort"), B.b30]] : [];
+  const extra = [sel.out != null ? kpi(t("rhOutMed"), "out", sel.out, short) : null, sel.steps != null ? kpi(t("rhStepsMed"), "steps", sel.steps, short) : null].filter(Boolean);
+  c.append(rhPanels({ M: sel }, rows, short, R, extra));
+  rhTrends(c, R, days);
+  if (days.some(d => d.ongoing)) c.append(el("p", { class: "note", style: "margin:8px 0 0", text: t("rOngoingNote") }));
+  const ch = card("c-rh-chart", t("rhChartTitle"), t("rhChartNote"));
+  sleepChart(ch, R);
+  const det = el("details", { style: "margin-top:12px" }, el("summary", { text: t("rTable") }));
+  const tbl = el("table");
+  const heads = ["rColDay", "rWake", "rSleep", "rColSlept", "rColAwake", "rFocus", "rPickups", "rAtWork", "rColBack"];
+  tbl.append(el("thead", {}, el("tr", {}, ...heads.map((h, i) => el("th", { class: i > 2 ? "n" : null, text: t(h) })))));
+  const tb = el("tbody");
+  days.forEach(d => tb.append(el("tr", {},
+    el("td", { text: dayLabel(d.date) }), el("td", { text: clockOf(d.wake, d.date) }), el("td", { text: d.ongoing ? t("rNotYet") : clockOf(d.sleep, d.date) }),
+    el("td", { class: "n", text: fmt(d.slept) }), el("td", { class: "n", text: fmt(d.awake) }), el("td", { class: "n", text: fmt(d.focus.seconds) }),
+    el("td", { class: "n", text: String(d.pickups.count) }), el("td", { class: "n", text: String(d.pickups.at_work) }),
+    el("td", { class: "n", text: d.pickups.back_median != null ? fmt(d.pickups.back_median) : "—" }))));
+  tbl.append(tb); det.append(el("div", { class: "tablewrap" }, tbl)); ch.append(det);
+  if (B && B.selected) rhPeriods(B.selected.periods, B.b30, R, false);
+  const fc = card("c-rh-focus", t("rhFocusCard"), t("rhFocusNoteRange"));
+  workBar(fc, S.work, S.focus, S.work_mid, S.work_short, R.settings, true);
+}
+
+// ---------- trends: the last 30 waking days, one small chart per key number, laid out under the three panels ----------
+// Bars for amounts, dots for clock times; the day(s) shown in color, earlier days grey, the 30-day median dashed.
+function miniChart(m, series, median, color) {
+  const box = el("div", { class: "minichart" });
+  requestAnimationFrame(() => {
+    const W = box.clientWidth || 300, H = 74, padT = 6, padB = 14;
+    const vals = series.map(s => s.v).filter(v => v != null);
+    if (!vals.length) { box.append(el("div", { class: "note", text: "—" })); return; }
+    const clock = MKIND[m] === "clock";
+    let lo = clock ? Math.min(...vals, median ?? Infinity) - 30 : 0, hi = Math.max(...vals, median ?? 0) * (clock ? 1 : 1.08) + (clock ? 30 : 0);
+    if (hi <= lo) hi = lo + 1;
+    const labs = clock ? [clockAt(hi - 30), clockAt(lo + 30)] : [mval(m, hi / 1.08), ""];
+    const padL = Math.ceil(Math.max(...labs.map(l => textWidth(l, 10)))) + 6;
+    const band = (W - padL) / series.length, y = v => padT + (1 - (v - lo) / (hi - lo)) * (H - padT - padB);
+    const svg = sv("svg", { width: W, height: H, role: "img", "aria-label": t("m_" + m) || m });
+    [[hi - (clock ? 30 : 0), labs[0]], [clock ? lo + 30 : 0, labs[1]]].forEach(([v, txt]) => {
+      if (!txt) return; const tx = sv("text", { x: padL - 4, y: y(clock ? v : hi / 1.08) + 3, "text-anchor": "end" }); tx.textContent = txt; tx.style.fontSize = "10px"; svg.append(tx);
+    });
+    svg.append(sv("line", { x1: padL, x2: W, y1: H - padB, y2: H - padB, stroke: "var(--axis)", "stroke-width": 1 }));
+    if (median != null) svg.append(sv("line", { x1: padL, x2: W, y1: y(median), y2: y(median), stroke: "var(--ink-2)", "stroke-width": 1, "stroke-dasharray": "3 3", opacity: 0.7 }));
+    const pts = [];
+    series.forEach((s, i) => {
+      const cx = padL + band * i + band / 2;
+      if (s.v != null) {
+        const fill = s.cur ? color : "var(--awake)";
+        if (clock) { svg.append(sv("circle", { cx, cy: y(s.v), r: s.cur ? 3.5 : 2.5, fill })); pts.push(`${cx},${y(s.v)}`); }
+        else { const bw = Math.max(1.5, Math.min(14, band * 0.66)), top = y(s.v);
+          svg.append(sv("rect", { x: cx - bw / 2, y: top, width: bw, height: Math.max(0.5, H - padB - top), fill, rx: Math.min(2, bw / 2) })); }
+      }
+      const hit = sv("rect", { x: padL + band * i, y: 0, width: band, height: H, fill: "transparent" });
+      hover(hit, ev => showTip(ev, `${dayLabel(s.date)}${s.live ? " · " + t("rhSoFar") : ""}`, [[t("m_" + m) || m, mval(m, s.v), s.cur ? color : "var(--awake)"]],
+        median != null ? t("rhMed", { v: mval(m, median) }) : ""));
+      svg.append(hit);
+    });
+    if (clock && pts.length > 1) svg.insertBefore(sv("polyline", { points: pts.join(" "), fill: "none", stroke: "var(--awake)", "stroke-width": 1 }), svg.firstChild);
+    const first = series[0], last = series[series.length - 1];
+    [[padL, first, "start"], [W, last, "end"]].forEach(([xx, s, anchor]) => { const tx = sv("text", { x: xx, y: H - 2, "text-anchor": anchor }); tx.textContent = s.date.slice(5).replace("-", "/"); tx.style.fontSize = "10px"; svg.append(tx); });
+    box.append(svg);
+  });
+  return box;
+}
+
+function rhTrends(c, R, current) {
+  const B = R.baseline;
+  if (!B || !B.history || !B.history.length) return;
+  const series = m => [...B.history.map(h => ({ date: h.date, v: h[m] })), ...current.map(d => ({ date: d.date, v: d.metrics[m], cur: true, live: d.ongoing }))];
+  const med = m => B.b30.metrics[m];
+  const focusColor = col(FOCUS_EVALS()[0] || EVALS[0]);
+  const cols = [
+    [t("pSleep"), "var(--sleep)", ["wake_min", "slept"]],
+    [t("pFocus"), focusColor, ["focus", "short"]],
+    [t("pDistract"), "var(--ink-2)", ["pickups", "at_work"]],
+  ];
+  const grid = el("div", { class: "trends" });
+  cols.forEach(([title, color, ms]) => {
+    const colEl = el("div", { class: "tcol" });
+    ms.forEach(m => {
+      const s = series(m), now = current.length === 1 ? current[0].metrics[m] : null;
+      colEl.append(el("div", { class: "mini" },
+        el("div", { class: "mh" }, el("span", { class: "mt", text: m === "short" ? t("pShort", { m: Math.round(R.settings.mid_min / 60) }) : t("m_" + m) }),
+          el("span", { class: "mm", text: t("rhMed", { v: mval(m, med(m)) }) })),
+        miniChart(m, s, med(m), color)));
+    });
+    grid.append(colEl);
+  });
+  c.append(el("div", { class: "trendwrap" }, el("h3", { text: t("rhTrends", { n: B.history.length + current.length }) }), grid));
+}
+
+// From falling asleep the night before to falling asleep again: sleep, each device, deep focus, time away.
+function rhTimeline(d, R) {
+  const c = card("c-rh-time", t("rhTimeline"), t("rhTimelineNote"));
+  const box = el("div"); c.append(box);
+  const a = new Date(d.fell_asleep).getTime(), w = new Date(d.wake).getTime();
+  const b = d.sleep ? new Date(d.sleep).getTime() : new Date(R.generated_at).getTime();
+  const segs = d.timeline || [];
+  const devs = [...new Set(segs.map(s => s.lane))].sort(laneRank);
+  const lanes = [["sleep", t("laneSleep")], ...devs.map(x => [x, x]), ["focus", t("rFocus")], ...(d.out && d.out.trips.length ? [["out", t("rOutLane")]] : [])];
+  const W = box.clientWidth || c.clientWidth - 36 || 900, padL = Math.ceil(Math.max(...lanes.map(([, l]) => textWidth(l, 12)))) + 12, laneH = 20, gap = 10, padT = 18;
+  const H = padT + lanes.length * (laneH + gap) + 16;
+  const x = v => padL + (v - a) / Math.max(1, b - a) * (W - padL - 4);
+  const svg = sv("svg", { width: W, height: H, role: "img", "aria-label": t("rhTimeline") });
+  const step = (b - a) / 3600000 > 30 ? 4 : 2;  // hour ticks
+  const first = new Date(a); first.setMinutes(0, 0, 0); first.setHours(first.getHours() + 1);
+  for (let tt = first.getTime(); tt < b; tt += 3600000) {
+    const dt = new Date(tt), h = dt.getHours();
+    if (h % step) continue;
+    const xx = x(tt);
+    svg.append(sv("line", { x1: xx, x2: xx, y1: padT - 2, y2: H - 16, stroke: h === 0 ? "var(--axis)" : "var(--grid)", "stroke-width": 1, "stroke-dasharray": h === 0 ? "3 3" : null }));
+    const lab = sv("text", { x: xx, y: H - 3, "text-anchor": "middle" }); lab.textContent = String(h).padStart(2, "0"); svg.append(lab);
+    if (h === 0) { const cap = sv("text", { x: xx + 4, y: 10 }); cap.textContent = localDate(dt).slice(5).replace("-", "/"); cap.style.fill = "var(--ink-2)"; svg.append(cap); }
+  }
+  [[t("rMarkSleep", { t: hm(a) }), a, "start"], [t("rMarkWake", { t: hm(w) }), w, "start"], ...(d.sleep ? [[t("rMarkSleep", { t: hm(b) }), b, "end"]] : [])].forEach(([txt, v, anchor]) => {
+    svg.append(sv("line", { x1: x(v), x2: x(v), y1: padT - 2, y2: H - 16, stroke: "var(--sleep)", "stroke-width": 1.5, "stroke-dasharray": "4 3" }));
+    const lab = sv("text", { x: x(v) + (anchor === "end" ? -4 : 4), y: 10, "text-anchor": anchor }); lab.textContent = txt; lab.style.fill = "var(--ink-2)"; svg.append(lab);
+  });
+  lanes.forEach(([key, label], i) => {
+    const y0 = padT + i * (laneH + gap);
+    const lab = sv("text", { x: 0, y: y0 + laneH / 2 + 4 }); lab.textContent = label; lab.style.fill = "var(--ink-2)"; lab.style.fontSize = "12px"; svg.append(lab);
+    svg.append(sv("rect", { x: padL, y: y0, width: W - padL - 4, height: laneH, fill: "var(--wash)", rx: 4 }));
+    const bar = (s, e, fill, tipTitle, rows, extra, hgt = laneH, dy = 0) => {
+      const xa = x(s), ww = Math.max(1.5, x(e) - xa);
+      const r = sv("rect", { x: xa, y: y0 + dy, width: ww, height: hgt, fill, rx: ww > 6 ? 2 : 0 });
+      hover(r, ev => showTip(ev, tipTitle, rows, extra)); svg.append(r);
+    };
+    if (key === "sleep") {
+      bar(a, w, "var(--sleep)", `${hm(a)}–${hm(w)} · ${fmt(d.slept)}`, [[t("rColSlept"), fmt(d.slept), "var(--sleep)"]],
+        d.wakings.length ? t("rWakingsList", { v: d.wakings.map(k => `${hm(k.time)} ${k.app}`).join(t("sep")) }) : "");
+      d.wakings.forEach(k => svg.append(sv("rect", { x: x(new Date(k.time).getTime()) - 1, y: y0, width: 2, height: laneH, fill: "var(--surface)" })));
+      if (d.sleep) bar(b, b + 1, "var(--sleep)", "", []);
+    } else if (key === "focus") {
+      d.focus.blocks.forEach(k => { const s = new Date(k.start).getTime(), e = new Date(k.end).getTime();
+        bar(s, e, col(k.evaluation), `${hm(s)}–${hm(e)} · ${fmt(k.seconds)}`, [[k.evaluation, k.project, col(k.evaluation)]], [k.domain, k.subdomain].filter(Boolean).join(" / ")); });
+    } else if (key === "out") {
+      d.out.trips.forEach(k => { const s = new Date(k.leave).getTime(), e = new Date(k.arrive).getTime();
+        bar(s, e, "var(--ink-2)", `${hm(s)}–${hm(e)} · ${fmt((e - s) / 1000)}`, [[t("rOutLane"), fmt((e - s) / 1000), "var(--ink-2)"]], "", laneH - 10, 5); });
+    } else {
+      segs.filter(s => s.lane === key).forEach(s => { const sa = new Date(s.start).getTime(), se = new Date(s.end).getTime();
+        bar(sa, se, col(s.evaluation), `${hm(sa)}–${hm(se)} · ${fmt((se - sa) / 1000)} · ${key}`, [[s.evaluation, s.app, col(s.evaluation)]],
+          [s.domain, s.subdomain, s.project].filter(Boolean).join(" / ")); });
+    }
+  });
+  box.append(svg);
+}
+
+// Periods of the day, two ways: counted from getting up, and by the clock (within the waking day).
+function rhPeriods(P, base, R, single) {
+  const c = card("c-rh-periods", t("rhPeriods"), single ? t("rhPeriodsNote") : t("rhPeriodsNoteRange"));
+  if (!P) { c.append(el("div", { class: "empty", text: t("noData") })); return; }
+  const wrap = el("div", { class: "pcols" });
+  [["wake", t("rhSinceWake")], ["clock", t("rhByClock")]].forEach(([kind, title]) => {
+    const list = Array.isArray(P[kind]) ? P[kind] : Object.entries(P[kind] || {}).map(([key, v]) => ({ key, ...v, evals: v.evals || {} }));
+    const B = base && base.periods ? base.periods[kind] || {} : {};
+    const order = kind === "clock" && !single ? ["morning", "afternoon", "evening", "night"] : null;
+    if (order) list.sort((p, q) => order.indexOf(p.key) - order.indexOf(q.key));
+    else if (kind === "wake" && !single) list.sort((p, q) => (p.key === "pre") - (q.key === "pre") || parseInt(p.key) - parseInt(q.key));
+    const grid = el("div", { class: "pgrid" }, el("div", { class: "ph", text: t("colPeriod") }), el("div", { class: "ph", text: t("colUse") }),
+      el("div", { class: "ph n", text: t("rFocus") }), el("div", { class: "ph n", text: t("rPickups") }));
+    const maxSpan = Math.max(...list.map(p => p.span || 0), 1);
+    list.forEach(p => {
+      const b = B[p.key];
+      const used = EVALS.reduce((s, e) => s + (p.evals[e] || 0), 0);
+      const when = single && p.start ? `${hm(p.start)}–${hm(p.end)}` : b && b.n ? t("rhNDays", { n: b.n }) : "";
+      const track = el("div", { class: "ptrack", style: `width:${Math.max(4, (p.span || maxSpan) / maxSpan * 100)}%` });
+      EVALS.forEach(e => { const v = p.evals[e] || 0; if (v <= 0) return;
+        const s = el("div", { style: `width:${v / Math.max(p.span || 1, used) * 100}%;background:${col(e)}` });
+        hover(s, ev => showTip(ev, `${PLABEL(p.key)}${when ? " · " + when : ""}`, evalRows(p.evals, used), t("rhUsedOf", { u: fmt(used), s: fmt(p.span || 0) })));
+        track.append(s); });
+      const cell = (m, v, bv) => el("div", { class: "pn" }, el("b", { text: m === "pickups" ? String(Math.round(v * 10) / 10) : fmt(v) }),
+        bv != null ? el("small", { text: `${t("rhMed", { v: m === "pickups" ? String(bv) : fmt(bv) })}${mdelta(m === "pickups" ? "pickups" : "focus", v, bv) && Math.abs(v - bv) >= (m === "pickups" ? 1 : 300) ? " · " + mdelta(m === "pickups" ? "pickups" : "focus", v, bv) : ""}` }) : null);
+      grid.append(el("div", { class: "pl" }, el("span", { text: PLABEL(p.key) }), when ? el("small", { text: when }) : null),
+        el("div", { class: "pbar" }, track), cell("focus", p.focus || 0, b ? b.focus : null), cell("pickups", p.pickups || 0, b ? b.pickups : null));
+    });
+    wrap.append(el("div", {}, el("h3", { text: title }), grid));
+  });
+  c.append(wrap);
+  const legend = el("div", { class: "legend", style: "margin-top:10px" });
+  META.evaluations.slice(0, 4).forEach(({ name }) => legend.append(el("div", { class: "item" }, el("span", { class: "sw", style: `background:${col(name)}` }), el("span", { text: name }))));
+  legend.append(el("div", { class: "item" }, el("span", { class: "desc", text: t("rhPeriodsLegend") })));
+  c.append(legend);
+}
+
+function rhFocus(d, R) {
+  const c = card("c-rh-focus", t("rhFocusCard"), t("rhFocusNote", { m: Math.round(R.settings.focus_min / 60), b: Math.round(R.settings.focus_break / 60) }));
+  const f = d.focus, p = d.pickups;
+  workBar(c, f.work, f.seconds, f.mid, f.short, R.settings, false);
+  const blocks = el("div", {}, el("h3", { text: t("rBlocks", { m: Math.round(R.settings.focus_min / 60) }) }));
+  if (f.blocks.length) f.blocks.forEach(b => blocks.append(el("div", { class: "rrow" },
+    el("span", { class: "sw", style: `background:${col(b.evaluation)}` }), el("span", { class: "tm", text: `${hm(b.start)}–${hm(b.end)}` }),
+    el("span", { class: "nm", text: b.project, title: [b.domain, b.subdomain, b.project].filter(Boolean).join(" / ") }), el("span", { class: "num", text: fmt(b.seconds) }))));
+  else blocks.append(el("p", { class: "note", text: t("rBlocksNone", { m: Math.round(R.settings.focus_min / 60), b: Math.round(R.settings.focus_break / 60) }) }));
+  const first = el("div", {}, el("h3", { text: t("rFirstApps") }));
+  first.append(p.first_apps.length ? el("div", { class: "chips" }, ...p.first_apps.map(([a, n]) => el("span", { class: "chip" }, el("b", { text: String(n) }), a))) : el("p", { class: "note", text: "—" }));
+  first.append(el("p", { class: "note", style: "margin-top:8px", text: p.at_work ? t("rhAtWorkLine", { n: p.at_work, r: p.returned, v: p.back_median != null ? fmt(p.back_median) : "—", x: p.not_returned }) : t("rAtWorkNone") }));
+  c.append(el("div", { class: "rcols" }, blocks, first));
+}
+
+function rhNight(d, R) {
+  const c = card("c-rh-night", t("rhNightCard"), null);
+  const night = el("div", {}, el("h3", { text: t("rNight") }),
+    el("p", { class: "note", text: t("rNightBody", { a: clockOf(d.fell_asleep, d.date), b: clockOf(d.wake, d.date), first: d.first_app || "—" }) }));
+  if (d.wakings.length) night.append(el("div", { class: "chips", style: "margin-top:6px;align-items:center" }, el("span", { class: "note", style: "margin:0", text: t("rWokeBriefly") }),
+    ...d.wakings.map(w => el("span", { class: "chip" }, el("b", { text: hm(w.time) }), w.app))));
+  const tonight = el("div", {}, el("h3", { text: t("rhTonight") }),
+    el("p", { class: "note", text: d.ongoing ? t("rhStillUp", { v: fmt(d.awake) }) : t("rhWentToBed", { s: clockOf(d.sleep, d.date), a: d.last_app || "—", v: fmt(d.awake) }) }));
+  const cols = el("div", { class: "rcols" }, night, tonight);
+  if (d.out && d.out.trips.length) cols.append(el("div", {}, el("h3", { text: t("rOutLane") }), ...d.out.trips.map(tr => el("div", { class: "rrow" },
+    el("span", { class: "sw", style: "background:var(--ink-2)" }), el("span", { class: "tm", text: `${hm(tr.leave)}–${hm(tr.arrive)}` }), el("span"),
+    el("span", { class: "num", text: fmt((new Date(tr.arrive) - new Date(tr.leave)) / 1000) })))));
+  c.append(cols);
+}
+
+// Create/Grow time split by how long it ran uninterrupted: one hue, darker = longer stretches.
+function workBar(c, work, deep, mid, short, st, perDay) {
+  if (!(work > 0)) return;
+  const fe = FOCUS_EVALS().join("/") || t("rWorkEvals");
+  const m = Math.round(st.focus_min / 60), m2 = Math.round(st.mid_min / 60);
+  const parts = [[t("rLong", { m }), deep, 1], [t("rMid", { a: m2, b: m }), mid, 0.4], [t("rShort", { m: m2 }), short, 0.04]];
+  const base = col(FOCUS_EVALS()[0] || EVALS[0]);
+  const box = el("div", { class: "rwork" }, el("div", { class: "lead" }, ...richT(perDay ? "rWorkLeadAvg" : "rWorkLead", { ev: fe, v: fmt(work), p: pct(deep, work), b: String(Math.round(st.focus_break / 60)) })));
+  const bar = el("div", { class: "segbar", role: "img", "aria-label": parts.map(([n, v]) => `${n} ${pct(v, work)}`).join(", ") });
+  const legend = el("div", { class: "legend" });
+  parts.forEach(([name, v, f]) => {
+    const sw = heatSwatch(base, f);
+    legend.append(el("div", { class: "item" }, el("span", { class: "sw", style: sw }), el("span", { text: name }), el("span", { class: "desc", text: `${fmt(v)} · ${pct(v, work)}` })));
+    if (!(v > 0)) return;
+    const seg = el("div", { style: `flex:${v} 1 0;${sw}` });
+    hover(seg, ev => showTip(ev, name, [[pct(v, work), fmt(v) + (perDay ? t("avgSuffix") : ""), base]]));
+    bar.append(seg);
+  });
+  box.append(bar, legend);
+  c.append(box);
+}
+
+// One row per waking day on a shared clock: the sleep before it, then the day itself with its focus blocks.
+function sleepChart(c, R) {
+  const days = R.days;
+  const rows = days.map(d => {
+    const w = relMin(d.wake, d.date), s = d.sleep ? relMin(d.sleep, d.date) : w + d.awake / 60;
+    return { d, a: relMin(d.fell_asleep, d.date), w, s };
+  });
+  const box = el("div", { class: "rchart" }); c.append(box);
+  const W = box.clientWidth || c.clientWidth - 36 || 800, narrow = W < 560;
+  let lo = Math.floor(Math.min(...rows.map(r => r.a)) / 180) * 180, hi = Math.ceil(Math.max(...rows.map(r => r.s)) / 180) * 180;
+  lo = Math.max(lo, -720); hi = Math.min(Math.max(hi, lo + 720), 2880);
+  const n = rows.length, rowH = n > 31 ? 11 : n > 14 ? 16 : 22, barH = rowH - (n > 31 ? 3 : 6), padT = 30;
+  const labels = rows.map(r => dayLabel(r.d.date));
+  const padL = Math.ceil(Math.max(...labels.map(l => textWidth(l)))) + 10;
+  const right = r => `${fmt(r.d.focus.seconds)} · ${t("rTimes", { n: r.d.pickups.count })}`;
+  const padR = narrow || rowH < 16 ? 6 : Math.ceil(Math.max(textWidth(t("rRightHead")), ...rows.map(r => textWidth(right(r))))) + 14;
+  const x = m => padL + (Math.min(Math.max(m, lo), hi) - lo) / (hi - lo) * (W - padL - padR);
+  const H = padT + n * rowH + 4;
+  const svg = sv("svg", { width: W, height: H, role: "img", "aria-label": t("rChartAria") });
+  // clock grid: a line every 3 hours, midnights stronger and named
+  for (let m = lo; m <= hi; m += 180) {
+    const midnight = ((m % 1440) + 1440) % 1440 === 0;
+    svg.append(sv("line", { x1: x(m), x2: x(m), y1: padT - 4, y2: H - 4, stroke: midnight ? "var(--axis)" : "var(--grid)", "stroke-width": 1, "stroke-dasharray": midnight ? "3 3" : null }));
+    if (!narrow || (m - lo) % 360 === 0) {
+      const lab = sv("text", { x: x(m), y: padT - 8, "text-anchor": "middle" });
+      lab.textContent = String(((m / 60) % 24 + 24) % 24).padStart(2, "0"); svg.append(lab);
+    }
+    if (midnight && m !== 0 && m > lo && m < hi) {
+      const cap = sv("text", { x: x(m) + 4, y: 9 }); cap.textContent = m > 0 ? t("rNextDayAxis") : t("rPrevDayAxis"); cap.style.fill = "var(--ink-2)"; svg.append(cap);
+    }
+  }
+  if (padR > 6) { const head = sv("text", { x: W - 2, y: padT - 8, "text-anchor": "end" }); head.textContent = t("rRightHead"); svg.append(head); }
+  rows.forEach((r, i) => {
+    const d = r.d, y = padT + i * rowH, by = y + (rowH - barH) / 2;
+    const g = sv("g", { class: "row-hit" });
+    g.append(sv("rect", { class: "bg", x: 0, y, width: W, height: rowH, fill: "transparent", rx: 4 }));
+    const lab = sv("text", { x: 0, y: y + rowH / 2 + 4 }); lab.textContent = labels[i]; lab.style.fill = "var(--ink-2)"; g.append(lab);
+    if (x(r.w) - x(r.a) > 0.5) g.append(sv("rect", { x: x(r.a), y: by, width: x(r.w) - x(r.a), height: barH, rx: Math.min(3, barH / 2), fill: "var(--sleep)" }));
+    d.wakings.forEach(wk => { const xx = x(relMin(wk.time, d.date)); g.append(sv("rect", { x: xx - 1, y: by, width: 2, height: barH, fill: "var(--surface)" })); });
+    g.append(sv("rect", { x: x(r.w), y: by, width: Math.max(1, x(r.s) - x(r.w)), height: barH, rx: Math.min(3, barH / 2), fill: "var(--awake)",
+      "stroke-dasharray": d.ongoing ? "3 2" : null, stroke: d.ongoing ? "var(--axis)" : null }));
+    d.focus.blocks.forEach(b => { const a = x(relMin(b.start, d.date)), e = x(relMin(b.end, d.date)); g.append(sv("rect", { x: a, y: by, width: Math.max(2, e - a), height: barH, rx: 2, fill: col(b.evaluation) })); });
+    (d.out ? d.out.trips : []).forEach(tr => { const a = x(relMin(tr.leave, d.date)), e = x(relMin(tr.arrive, d.date)); g.append(sv("rect", { x: a, y: by + barH - Math.max(2, barH / 4), width: Math.max(2, e - a), height: Math.max(2, barH / 4), fill: "var(--ink-2)" })); });
+    if (padR > 6) { const num = sv("text", { x: W - 2, y: y + rowH / 2 + 4, "text-anchor": "end" }); num.textContent = right(r); g.append(num); }
+    hover(g, ev => showTip(ev, dayLabel(d.date), [
+      [t("rWake"), clockOf(d.wake, d.date), "var(--sleep)"], [t("rSleep"), d.ongoing ? t("rNotYet") : clockOf(d.sleep, d.date), "var(--sleep)"],
+      [t("rColSlept"), fmt(d.slept), "var(--sleep)"], [t("rColAwake"), fmt(d.awake), "var(--axis)"],
+      [t("rFocus"), fmt(d.focus.seconds), col(FOCUS_EVALS()[0] || EVALS[0])], [t("rPickups"), t("rTimes", { n: d.pickups.count }), "var(--ink-2)"],
+      [t("rAtWork"), t("rTimes", { n: d.pickups.at_work }), "var(--ink-2)"],
+      ...(d.out ? [[t("rOutLane"), fmt(d.out.seconds), "var(--ink-2)"]] : []), ...(d.steps != null ? [[t("rSteps"), stepsFmt(d.steps), "var(--ink-2)"]] : [])],
+      [t("rFellAsleep", { t: clockOf(d.fell_asleep, d.date) }), d.wakings.length ? t("rWakingsList", { v: d.wakings.map(w => `${hm(w.time)} ${w.app}`).join(t("sep")) }) : "", t("rOpenDay")].filter(Boolean).join("\n")));
+    g.addEventListener("click", () => setDay(d.date));
+    g.addEventListener("keydown", e => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), setDay(d.date)));
+    svg.append(g);
+  });
+  box.append(svg);
+  const legend = el("div", { class: "legend", style: "margin-top:8px" },
+    el("div", { class: "item" }, el("span", { class: "sw", style: "background:var(--sleep)" }), el("span", { text: t("rLegSleep") })),
+    el("div", { class: "item" }, el("span", { class: "sw", style: "background:var(--awake)" }), el("span", { text: t("rLegAwake") })),
+    ...FOCUS_EVALS().map(e => el("div", { class: "item" }, el("span", { class: "sw", style: `background:${col(e)}` }), el("span", { text: t("rLegFocus", { ev: e }) }))),
+    R.signals && R.signals.places ? el("div", { class: "item" }, el("span", { class: "sw", style: "background:var(--ink-2);height:4px" }), el("span", { text: t("rOutLane") })) : null,
+    el("div", { class: "item" }, el("span", { class: "desc", text: t("rLegNotch") })));
+  c.append(legend);
+}
+
+const OUT_LANE = "\u0000out";
+function rhythmTrips(t0, t1) {  // [[start ms, end ms]] away from home, clipped to the calendar day
+  if (!rh.data || rh.q !== lastQueryRhythm()) return [];
+  const seen = new Set(), out = [];
+  rh.data.days.forEach(d => (d.out ? d.out.trips : []).forEach(tr => {
+    const a = Math.max(new Date(tr.leave).getTime(), t0), b = Math.min(new Date(tr.arrive).getTime(), t1);
+    if (b > a && !seen.has(a)) { seen.add(a); out.push([a, b]); }
+  }));
+  return out.sort((p, q) => p[0] - q[0]);
+}
+const stepsFmt = n => Math.round(n).toLocaleString(LANG === "zh" ? "zh-CN" : "en-US");
+function outTile(out, steps, perDay) {  // away from home and steps, when the iPhone logs them
+  if (out) return rtile(t(perDay ? "rOutAvg" : "rOut"), fmt(out.seconds), [t(perDay ? "rOutAvgN" : "rOutN", { n: perDay ? Math.round(out.count * 10) / 10 : out.count }),
+    steps != null ? t("rStepsN", { n: stepsFmt(steps) }) : ""].filter(Boolean).join(" · "));
+  if (steps != null) return rtile(t(perDay ? "rStepsAvg" : "rSteps"), stepsFmt(steps), "");
+  return null;
+}
+
+// Wake / sleep marks on the single-day timeline (calendar day), once the rhythm data is in.
+function rhythmMarks(t0, t1) {
+  if (!rh.data || rh.q !== lastQueryRhythm()) return [];
+  const out = [];
+  rh.data.days.forEach(d => [["rMarkSleep", d.fell_asleep], ["rMarkWake", d.wake], ["rMarkSleep", d.sleep]].forEach(([k, iso]) => {
+    if (!iso) return;
+    const v = new Date(iso).getTime();
+    if (v >= t0 && v <= t1 && !out.some(m => m.v === v)) out.push({ k, v });
+  }));
+  return out.sort((a, b) => a.v - b.v);
+}
+function lastQueryRhythm() {
+  const q = new URLSearchParams({ range: state.range });
+  if (state.range === "day") q.set("date", state.date);
+  return q.toString();
+}
+async function fetchRhythm() {  // shared by the 作息与专注 view and the overview's timeline marks
+  const q = lastQueryRhythm();
+  if (rh.q === q && (rh.data || rh.loading)) return rh;
+  rh = { q, data: null, error: null, loading: true };
+  let res = null, err = null;
+  try { res = await api("/api/rhythm?" + q); } catch (e) { err = e.message; }
+  if (rh.q === q) rh = { q, data: res, error: err, loading: false };
+  return rh;
+}
+async function loadRhythm() {  // overview, one day: wake / sleep marks and time away on its timeline
+  if (!data || data.error || data.range.days > 1) return;
+  const q = lastQueryRhythm();
+  await fetchRhythm();
+  if (rh.q === q && state.view === "overview" && data && !data.error && data.range.days <= 1) renderTimeline();
+}
+
 // ---------- phone access (read-only link on the local network) ----------
 async function renderPhone() {
-  hideCards([...OVERVIEW_CARDS, "c-calendar", "c-setup", "c-pending", "c-settings"]);
+  hideCards([...OVERVIEW_CARDS, ...RH_CARDS, "c-calendar", "c-setup", "c-pending", "c-settings"]);
   const card_ = card("c-phone", t("phoneTitle"), null), c = el("div");
   card_.append(c, el("div", { class: "wiz-nav" }, el("button", { class: "btn", type: "button", onclick: () => { state.view = "overview"; load(); } }, t("phoneBack"))));
   await phoneSection(c);
@@ -529,9 +1106,57 @@ async function phoneSection(c) {  // also used on the settings page
   c.append(el("div", { style: "font-weight:600;margin-top:14px", text: t("phoneTips") }), tips);
 }
 
+// ---------- leaving home and steps: iPhone Shortcuts automations append to iCloud Drive ----------
+async function phonelogSection(c) {
+  let st;
+  try { st = await api("/api/phonelog"); } catch (e) { c.replaceChildren(el("div", { class: "err", text: e.message })); return; }
+  const when = iso => `${iso.slice(5, 10).replace("-", "/")} ${hm(iso)}`;
+  const row = (label, x) => el("div", { class: "set-row" }, el("span", { class: "pill" + (x.found && x.entries ? " on" : "") }, el("i"), label),
+    el("span", { class: "note", style: "margin:0", text: x.found && x.entries ? t("plEntries", { n: x.entries, t: when(x.last) }) : x.found ? t("plEmpty") : t("plNone") }));
+  const toast = el("span", { class: "toast" });
+  const init = el("button", { class: "btn", type: "button" }, t("plInit"));
+  init.addEventListener("click", async () => {
+    init.disabled = true;
+    try { await post("phonelog-init"); await phonelogSection(c); } catch (e) { toast.textContent = e.message; toast.className = "toast err"; init.disabled = false; }
+  });
+  const add = el("button", { class: "btn primary", type: "button" }, t("plShortcuts"));
+  const addNote = el("span", { class: "toast" });
+  add.addEventListener("click", async () => {
+    add.disabled = true; addNote.textContent = "…"; addNote.className = "toast";
+    try { const r = await post("phonelog-shortcuts"); addNote.textContent = t("plShortcutsDone", { n: r.files.length }); }
+    catch (e) { addNote.textContent = e.message; addNote.className = "toast err"; }
+    add.disabled = false;
+  });
+  const how = el("details", { open: !(st.places.found || st.steps.found) }, el("summary", { text: t("plHow") }));
+  [["plA", "plAsteps"], ["plB", "plBsteps"], ["plC", "plCsteps"]].forEach(([h, s]) =>
+    how.append(el("div", { style: "font-weight:600;margin:12px 0 2px", text: t(h) }), el("ol", { class: "tips" }, ...t(s).map(x => el("li", { text: x })))));
+  how.append(el("p", { class: "note", style: "margin-top:10px", text: t("plNote") }));
+  c.replaceChildren(row(t("plPlaces"), st.places), row(t("plSteps"), st.steps),
+    el("div", { class: "set-row" }, add, addNote),
+    el("div", { class: "set-row" }, st.places.found && st.steps.found ? null : init, el("span", { class: "note", style: "margin:0", text: t("plFolder") }), toast), how);
+}
+
+// ---------- background precompute (store.py) ----------
+const bytesFmt = n => n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`;
+async function perfSection(c) {
+  let st;
+  try { st = await api("/api/store"); } catch (e) { c.replaceChildren(el("div", { class: "err", text: e.message })); return; }
+  const toast = el("span", { class: "toast" });
+  const act = async (fn) => { try { await fn(); } catch (e) { toast.textContent = e.message; toast.className = "toast err"; return; } if (c.isConnected) perfSection(c); };
+  const toggle = el("button", { class: "btn" + (st.enabled ? "" : " primary"), type: "button", onclick: () => act(() => post("settings", { precompute: !st.enabled })) },
+    st.enabled ? t("perfDisable") : t("perfEnable"));
+  const rebuild = el("button", { class: "btn", type: "button", onclick: () => act(() => post("cache-rebuild")) }, t("perfRebuild"));
+  const when = st.last_refresh ? hm(st.last_refresh) : "—";
+  const info = [st.enabled ? t("perfStatus", { t: when, n: st.days, s: bytesFmt(st.bytes || 0) }) : t("perfOffNote"),
+    st.building ? t("perfBuilding", { d: st.building.done, n: st.building.total }) : "", st.error ? t("perfErr", { e: st.error }) : ""].filter(Boolean);
+  c.replaceChildren(el("div", { class: "phone-state" }, el("span", { class: "pill" + (st.enabled && st.running ? " on" : "") }, el("i"), st.enabled ? t("perfOn") : t("perfOff")),
+    toggle, st.enabled ? rebuild : null, toast), ...info.map(x => el("p", { class: "note", style: "margin:4px 0 0", text: x })));
+  if (st.building) setTimeout(() => c.isConnected && perfSection(c), 3000);
+}
+
 // ---------- settings ----------
 async function renderSettings() {
-  hideCards([...OVERVIEW_CARDS, "c-calendar", "c-setup", "c-pending", "c-phone"]);
+  hideCards([...OVERVIEW_CARDS, ...RH_CARDS, "c-calendar", "c-setup", "c-pending", "c-phone"]);
   const c = card("c-settings", t("settingsTitle"), null);
   const sec = (title, lead) => { const s = el("div", { class: "set-sec" }, el("h3", { text: title })); if (lead) s.append(el("p", { class: "note", text: lead })); c.append(s); return s; };
   // appearance
@@ -569,8 +1194,12 @@ async function renderSettings() {
   cat.append(el("div", { class: "set-row" }, resetBtn, el("span", { class: "note", style: "margin:0", text: t("resetRulesNote") })), resetBox);
   // duration rules
   rulesForm(sec(t("rulesTitle"), t("rulesNote")));
+  // leaving home and steps, logged by iPhone Shortcuts
+  const pl = el("div"); sec(t("plTitle"), t("plLead")).append(pl); phonelogSection(pl);
   // phone access
   const ph = el("div"); sec(t("phoneTitle")).append(ph); phoneSection(ph);
+  // background precompute
+  const pf = el("div"); sec(t("secPerf"), t("perfLead")).append(pf); perfSection(pf);
   // agents
   sec(t("secAgent")).append(agentBox(null));
   // about
@@ -595,6 +1224,7 @@ function render() {
   hideCards(["c-calendar", "c-setup", "c-phone", "c-settings"]);
   renderPending();
   if (data.error) { hideCards(OVERVIEW_CARDS); const c = card("c-summary", t("error")); c.append(el("div", { class: "err", text: data.error })); return; }
+  hideCards(RH_CARDS);
   renderSummary(); renderTimeline(); renderDaily(); renderHeat(); renderHourly(); renderDomains(); renderProjects(); renderTable();
   document.getElementById("updated").textContent = t("updated", { t: hm(data.generated_at) });
 }
@@ -602,7 +1232,7 @@ function render() {
 // ---------- calendar ----------
 let calScrolledWeek = null;
 function renderCalendar() {
-  hideCards([...OVERVIEW_CARDS, "c-setup", "c-pending", "c-phone", "c-settings"]);
+  hideCards([...OVERVIEW_CARDS, ...RH_CARDS, "c-setup", "c-pending", "c-phone", "c-settings"]);
   if (cal.error) { const c = card("c-calendar", t("error")); c.append(el("div", { class: "err", text: cal.error })); return; }
   const ws = new Date(cal.week.start), we = new Date(new Date(cal.week.end).getTime() - 1);
   const c = card("c-calendar", t("calTitle"), t("calNote", { a: localDate(ws), b: localDate(we), n: cal.slot_minutes }));
@@ -674,7 +1304,7 @@ const STEPS = ["stepWelcome", "stepChecks", "stepLook", "stepTag", "stepRules", 
 const wiz = { step: 0, timer: null, edits: {} };
 
 function renderSetup() {
-  hideCards([...OVERVIEW_CARDS, "c-calendar", "c-pending", "c-phone", "c-settings"]);
+  hideCards([...OVERVIEW_CARDS, ...RH_CARDS, "c-calendar", "c-pending", "c-phone", "c-settings"]);
   clearInterval(wiz.timer);
   const c = card("c-setup", t("wizard"), null);
   const nav = el("div", { class: "steps" });
@@ -891,8 +1521,10 @@ function syncControls() {
   document.getElementById("slot").hidden = !calv;
   document.getElementById("slot").value = state.slot;
   deviceOptions();
+  const rhv = state.view === "rhythm";
+  document.getElementById("device").hidden = rhv;  // sleep and focus are about the person: always all devices
   const split = document.getElementById("split");  // combined | detailed: only matters with several devices of one kind
-  split.hidden = !multiDevice() || state.device.startsWith("name:");
+  split.hidden = rhv || !multiDevice() || state.device.startsWith("name:");
   split.querySelectorAll("button").forEach(b => b.setAttribute("aria-pressed", String((b.dataset.s === "1") === !!state.split)));
   document.getElementById("prev").setAttribute("aria-label", t(calv ? "prevWeek" : "prevDay"));
   document.getElementById("next").setAttribute("aria-label", t(calv ? "nextWeek" : "nextDay"));
@@ -932,13 +1564,23 @@ async function load() {
     document.getElementById("app").classList.remove("loading");
     renderCalendar();
     live = !cal.error && new Date(cal.week.end).getTime() > Date.now();
+  } else if (state.view === "rhythm") {
+    q = new URLSearchParams({ view: "rhythm", range: state.range });
+    if (state.range === "day") q.set("date", state.date);
+    rh.q = "";  // always fresh (the server answers from its prepared views)
+    await fetchRhythm();
+    document.getElementById("app").classList.remove("loading");
+    renderRhythmView();
+    live = state.range === "today";
   } else {
+    rh.q = "";
     q = new URLSearchParams({ range: state.range, device: state.device });
     if (state.split && multiDevice()) q.set("split", "1");
     if (state.range === "day") q.set("date", state.date);
     try { data = await api("/api/data?" + q); setMeta(data.meta); } catch (e) { data = { error: e.message }; }
     document.getElementById("app").classList.remove("loading");
     render();
+    if (!data.error) loadRhythm();
     live = state.range === "today";
   }
   lastQuery = q.toString();
@@ -984,7 +1626,7 @@ async function switchLang(l) {
   if (state.view === "setup") renderSetup(); else if (state.view === "calendar") { calScrolledWeek = null; load(); } else load();
 }
 document.querySelectorAll("#langs button").forEach(b => b.addEventListener("click", () => switchLang(b.dataset.l)));
-let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (state.view === "calendar") cal && !cal.error && renderCalendar(); else if (state.view === "overview") data && render(); }, 150); });
+let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTimeout(() => { if (state.view === "calendar") cal && !cal.error && renderCalendar(); else if (state.view === "overview") data && render(); else if (state.view === "rhythm") rh.data && renderRhythmView(); }, 150); });
 
 (async function boot() {
   try { Object.assign(state, JSON.parse(localStorage.getItem("tt-dash") || "{}")); } catch (e) {}
@@ -1001,6 +1643,7 @@ let rz; window.addEventListener("resize", () => { clearTimeout(rz); rz = setTime
     const n = parseInt(location.hash.split("/")[1], 10);  // #setup/4 opens step 4
     if (n >= 1 && n <= STEPS.length) wiz.step = n - 1;
   }
+  else if (hp.get("view") === "rhythm") { state.view = "rhythm"; state.range = hp.get("range") || "today"; state.date = hp.get("date"); }
   else if (hp.get("view") === "calendar") { state.view = "calendar"; state.calDate = hp.get("date"); if (hp.get("slot")) state.slot = hp.get("slot"); }
   else if (hp.get("range")) { state.view = "overview"; state.range = hp.get("range"); state.date = hp.get("date"); }
   if (hp.get("device")) state.device = hp.get("device");

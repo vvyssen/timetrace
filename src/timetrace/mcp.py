@@ -1,7 +1,7 @@
 """timetrace MCP server — stdio JSON-RPC (newline-delimited), no dependencies.
 
 Shares queries/onboarding with the CLI, so agents and the dashboard always see the same numbers.
-Tools: summary, timeline, query, schema, taxonomy, suggest, tag, doctor.
+Tools: summary, timeline, rhythm, query, schema, taxonomy, suggest, tag, doctor.
 """
 import json
 import sys
@@ -33,6 +33,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {**RANGE, "group_by": {"type": "string", "default": "domain,evaluation"}, "device": DEVICE, "limit": {"type": "integer", "default": 50}}}},
     {"name": "timeline", "description": "Interval-by-interval timeline (what was used when). Use for 'what was I doing yesterday at 3pm'.",
      "inputSchema": {"type": "object", "properties": {**RANGE, "device": DEVICE, "min_seconds": {"type": "number", "default": 30}, "merge_gap": {"type": "number", "default": 60}, "limit": {"type": "integer", "default": 200}}}},
+    {"name": "rhythm", "description": "Per waking day — from getting up to falling asleep, which can be after midnight — inferred from use of all devices: wake and sleep times (and brief wakings, e.g. an alarm), deep-focus blocks (25+ min on one thing in Create/Grow), phone pickups, quick checks and pickups during Mac work with time until back at work. Use for sleep schedule, focus and distraction questions; calendar-day totals stay in summary. Times are estimates from device use, not a sleep tracker.",
+     "inputSchema": {"type": "object", "properties": {**RANGE}}},
     {"name": "query", "description": "Read-only SQL (single SELECT/WITH, no semicolons) over the `intervals` table — see `schema` for columns.",
      "inputSchema": {"type": "object", "properties": {"sql": {"type": "string"}, **RANGE, "device": DEVICE, "limit": {"type": "integer", "default": 500}}, "required": ["sql"]}},
     {"name": "schema", "description": "Columns of the intervals table, data sources and caveats. Call this first.", "inputSchema": {"type": "object", "properties": {}}},
@@ -66,6 +68,12 @@ def do_timeline(p):
     return {"range": _info(start, end), "rows": rows}
 
 
+def do_rhythm(p):
+    from . import rhythm as R
+    start, end = _range(p)
+    return R.analyze(start, end)
+
+
 def do_query(p):
     start, end = _range(p)
     cols, rows = Q.query(start, end, p.get("sql"), p.get("device") or "all", int(p.get("limit") or 500))
@@ -77,7 +85,7 @@ def do_suggest(p):
 
 
 HANDLERS = {
-    "summary": do_summary, "timeline": do_timeline, "query": do_query,
+    "summary": do_summary, "timeline": do_timeline, "rhythm": do_rhythm, "query": do_query,
     "schema": lambda p: Q.schema(), "taxonomy": lambda p: config.get(),
     "suggest": do_suggest, "tag": lambda p: onboarding.apply_tags(p.get("tags") or []),
     "doctor": lambda p: onboarding.status(),

@@ -6,9 +6,11 @@ config.yaml apply as-is. Writes need a per-start token, a loopback client and a 
 network, where only read routes are served and only with the read-only token.
 """
 import collections
+import hashlib
 import ipaddress
 import json
 import os
+import resource
 import secrets
 import subprocess
 import threading
@@ -18,15 +20,24 @@ from http.cookies import SimpleCookie
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
-from .. import __version__, config, intervals as I, lan, onboarding, paths, services, settings
+from .. import __version__, agentrun, config, intervals as I, lan, onboarding, paths, phonelog, rhythm, services, settings, store
 
 TOKEN = secrets.token_urlsafe(24)
 STATIC = {"/favicon.png", "/apple-touch-icon.png", "/icon-512.png", "/manifest.webmanifest", "/i18n.js", "/app.js"}
-READ_ONLY_ROUTES = {"/api/data", "/api/calendar", "/api/meta"}  # what a phone with the read-only link may fetch
+READ_ONLY_ROUTES = {"/api/data", "/api/calendar", "/api/rhythm", "/api/meta"}  # what a phone with the read-only link may fetch
 COOKIE = "tt_ro"
 WEEKDAYS = {"zh": "一二三四五六日", "en": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]}
 _lock = threading.Lock()
 _cache = {}
+
+
+def asset_version():
+    """Short hash of the scripts, put into their URLs: after an update the browser fetches the new ones
+    instead of trusting its cache (the installed files can carry the same old timestamps)."""
+    h = hashlib.sha1()
+    for name in ("i18n.js", "app.js"):
+        h.update((paths.STATIC / name).read_bytes())
+    return h.hexdigest()[:10]
 
 
 def evals_dict(order):
@@ -123,6 +134,8 @@ def build(params):
     dom = collections.defaultdict(lambda: {"evals": evals_dict(order), "subs": collections.defaultdict(lambda: evals_dict(order))})
     proj = collections.defaultdict(lambda: {"evals": evals_dict(order), "devices": set()})
     apps = collections.defaultdict(lambda: {"evals": evals_dict(order), "domain": "", "project": ""})
+    agent_on = agentrun.labels(cfg)[0]
+    by_eval_agent = evals_dict(order)  # the part of each evaluation spent while a coding agent was working
     for r in rows:
         ev = r["evaluation"] if r["evaluation"] in by_eval else u
         clipped = 0.0
@@ -140,6 +153,8 @@ def build(params):
             continue
         total += clipped
         by_eval[ev] += clipped
+        if r.get("agent") == agent_on:
+            by_eval_agent[ev] += clipped
         by_dev[lane(r)][ev] += clipped
         dm = dom[r["domain"]]
         dm["evals"][ev] += clipped
@@ -168,11 +183,19 @@ def build(params):
                                  "evaluation": r["evaluation"], "rule": r.get("duration_rule") or ""})
     return {"meta": meta(), "range": {"key": rng, "start": start.isoformat(), "end": end.isoformat(), "days": len(days)},
             "device": params.get("device", "all"), "split": params.get("split") == "1", "generated_at": datetime.now(I.LOCAL).isoformat(),
-            "total": total, "by_eval": by_eval, "by_device": dict(sorted(by_dev.items(), key=lambda kv: lane_rank(kv[0]))),
+            "total": total, "by_eval": by_eval, "by_eval_agent": by_eval_agent if agentrun.enabled(cfg) else None, "by_device": dict(sorted(by_dev.items(), key=lambda kv: lane_rank(kv[0]))),
             "daily": [{"date": k, "evals": v} for k, v in days.items()],
             "hourly": [{"hour": h, "evals": v} for h, v in enumerate(hours)],
             "heat": {"evals": order, "days": [{"date": k, "h": [[round(x) for x in hr] for hr in v]} for k, v in heat.items()]} if heat else None,
             "domains": domains, "projects": projects, "apps": app_rows, "timeline": timeline}
+
+
+def build_rhythm(params):
+    """Wake / sleep, focus and pickups per waking day for the overview's range. Always all devices."""
+    rng, start, end = resolve(params)
+    out = rhythm.analyze(start, end, config.get())
+    out["range"]["key"] = rng
+    return out
 
 
 def slot_pieces(r, start, end, slot_sec):
@@ -263,8 +286,26 @@ def build_calendar(params):
             "device": params.get("device", "all"), "now": now.isoformat(), "generated_at": now.isoformat(), "blocks": out}
 
 
+def _freshness():
+    """Part of every response-cache key: the cache version while the background worker keeps data fresh
+    (so a view is computed once per change), otherwise the current minute."""
+    st = store._state
+    return ("v", store.version()) if st["thread"] is not None and st["thread"].is_alive() else ("m", int(time.time() // 60))
+
+
+WARM = [("data", {"range": r, "device": "all"}, build) for r in ("today", "yesterday", "7d", "30d")] + \
+       [("rhythm", {"range": r}, build_rhythm) for r in ("today", "yesterday", "7d", "30d")] + \
+       [("cal", {"view": "calendar", "device": "all", "slot": "15"}, build_calendar)]
+
+
+def warm():
+    """After the background worker updated the data: compute the views people open most, before they ask."""
+    for kind, params, fn in WARM:
+        cached(kind, params, fn)
+
+
 def cached(kind, params, fn):
-    key = (kind, tuple(sorted(params.items())), config._cache.get("mtime"), int(time.time() // 60))
+    key = (kind, tuple(sorted(params.items())), config._cache.get("mtime"), _freshness())
     with _lock:
         if key in _cache:
             return _cache[key]
@@ -303,10 +344,20 @@ def action(name, body):
     elif name == "duration":
         return {"duration_rules": onboarding.set_duration_rules(body.get("gap_minutes"), body.get("thresholds"))}
     elif name == "settings":
-        allowed = {k: body[k] for k in ("lang", "setup_done") if k in body}
+        allowed = {k: body[k] for k in ("lang", "setup_done", "precompute") if k in body}
         if allowed.get("lang") not in (None, "zh", "en"):
             raise ValueError("lang must be zh or en")
-        return settings.save(**allowed)
+        if "precompute" in allowed:
+            allowed["precompute"] = bool(allowed["precompute"])
+        out = settings.save(**allowed)
+        if "precompute" in allowed:
+            store.start() if allowed["precompute"] else store.stop()
+        return out
+    elif name == "cache-rebuild":  # settings page: drop the cache; the worker (or the next request) rebuilds it
+        store.clear()
+        if store.enabled():
+            threading.Thread(target=store.refresh, daemon=True).start()
+        return store.status()
     elif name == "lan":  # phone access: {"enabled": bool} and/or {"rotate": true}
         if "enabled" in body:
             lan.enable() if body["enabled"] else lan.disable()
@@ -318,6 +369,11 @@ def action(name, body):
         dst = config.backup()
         config.init(lang=config.get().get("lang") or settings.load()["lang"], force=True)
         return {"ok": True, "backup": str(dst) if dst else None}
+    elif name == "phonelog-shortcuts":  # settings page: the three iPhone shortcuts, opened in Shortcuts on this Mac to add
+        from .. import ishortcuts
+        return {"files": [f.name for f in ishortcuts.install(settings.load()["lang"])]}
+    elif name == "phonelog-init":  # settings page: create iCloud Drive › Shortcuts › timetrace for the iPhone automations
+        return {"folder": str(phonelog.init()), **phonelog.status()}
     elif name == "reset-labels":  # regenerate rule labels in the chosen language (only offered before any tagging)
         config.init(lang=body.get("lang") or settings.load()["lang"], force=True)
     else:
@@ -356,6 +412,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     def end_headers(self):
         self.send_header("Referrer-Policy", "no-referrer")
+        if urlparse(self.path).path in STATIC:  # revalidate scripts and icons instead of guessing how long to keep them
+            self.send_header("Cache-Control", "no-cache")
         super().end_headers()
 
     def _denied(self):
@@ -392,21 +450,25 @@ class Handler(SimpleHTTPRequestHandler):
         ro_token = self._ro_token(params) if mode == "ro" else None
         params.pop("t", None)
         routes = {"/api/data": lambda: cached("data", params, build), "/api/calendar": lambda: cached("cal", params, build_calendar),
+                  "/api/rhythm": lambda: cached("rhythm", {k: params[k] for k in ("range", "date") if k in params}, build_rhythm),
                   "/api/meta": meta, "/api/setup/status": onboarding.status,
                   "/api/setup/first-look": lambda: onboarding.first_look(int(params.get("days", 14))),
                   "/api/setup/candidates": lambda: onboarding.candidates(int(params.get("days", 14))),
                   "/api/setup/pending": lambda: cached("pending", {}, lambda p: onboarding.pending()),
-                  "/api/setup/agent": agent_info,
+                  "/api/setup/agent": agent_info, "/api/phonelog": phonelog.status, "/api/store": store.status,
                   "/api/about": lambda: {"version": __version__, "config": str(paths.CONFIG), "backups": str(paths.BACKUPS)}, "/api/lan": lambda: {**lan.status(), "listening": bool(_server["httpd"]) and _server["httpd"].server_address[0] != "127.0.0.1"}}
         if u.path in routes:
             try:
                 return self._json(routes[u.path]())
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except Exception as e:
                 return self._json({"error": f"{type(e).__name__}: {e}"}, 500)
         if u.path not in ("/", "/index.html"):
             return self.send_error(404)
         html = (paths.STATIC / "index.html").read_text(encoding="utf-8")
         html = html.replace("__TIMETRACE_TOKEN__", TOKEN if mode == "rw" else "").replace("__TIMETRACE_RO__", "true" if mode == "ro" else "false")
+        html = html.replace("__TIMETRACE_ASSETS__", asset_version())
         body = html.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -464,8 +526,22 @@ def rebind():
     return True
 
 
+def _raise_nofile(target=4096):
+    """macOS launchd starts user agents with a soft RLIMIT_NOFILE of 256, which a busy threaded server can hit."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ValueError, OSError):
+        pass
+
+
 def main():
+    _raise_nofile()
     port = int(os.environ.get("TIMETRACE_PORT") or settings.load()["port"])
+    store.on_refresh(warm)
+    store.start()  # background precompute, if the setting is on
     ThreadingHTTPServer.allow_reuse_address = True
     while True:
         host = bind_host()

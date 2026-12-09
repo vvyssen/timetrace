@@ -92,8 +92,10 @@ claude "$(timetrace agent prompt)"       # Codex 用户：codex "$(timetrace age
 
 - **概览**：按评价、设备、天、小时汇总，还有领域和项目排行。可以看今天、昨天、近 7 天、近 30 天，或任意一天。
 - **时段分布**：「近 7 天 / 近 30 天」里有一张「小时 × 天」的热力图（近 30 天按星期几取平均）。可以按评价筛选，比如只看「消遣」都落在什么时候，旁边一句话写出最集中的时段和深夜占比。
+- **作息与专注**：和「概览」「日历」并列的独立视图。「概览」按自然日统计，这里按生物天分析，从起床算到入睡（常常过了午夜）；概览的时间线上仍会标出起床和入睡。每个数字旁边都列出之前 7 天、30 天清醒日的中位数，几条要点说明变化最大的地方；有一条从入睡到入睡的时间线；还会把一天按两种方式切成时间段：从起床算起（0–2 小时、2–4 小时……入睡前 1 小时）和按钟点（深夜归入它所在的清醒日），每段列出按评价的使用、深度专注和拿起手机次数，并和近 30 天中位数对比。起床和入睡由所有设备的使用自动推断，不写死任何钟点，作息变了会跟着变：所有设备都没在用的最长一段算睡觉，中间短暂看一眼手机（比如关闹钟）算中途醒来，不算起床。每天会给出：起床和入睡时间；深度专注，即「创造/提升」里连续 25 分钟以上做同一件事，中途离开超过「同一次使用」的间隔就算中断，看手机也算；「创造/提升」时间按连续时长分成长段、中段和碎片的比例；拿起手机次数和 30 秒内的快速查看；工作中拿起手机的次数，以及多久回到工作。近 7 天和近 30 天视图有一张作息图，每天一行。这是根据屏幕使用做的估算，不是睡眠监测。
+- **外出与步数（可选）**：用 iPhone 快捷指令的自动化，把离开家、回到家的时间和每小时步数写进 iCloud 云盘 › 快捷指令 › timetrace。这样出门和走动的时间就不会被算成睡觉，每天还会显示外出时间和步数；睡眠本身仍按设备使用推断。设置大约 5 分钟：步骤在「设置 › 外出与步数」里，`timetrace phonelog --init` 可以建好文件夹。不需要 Apple Watch。「健康」里的睡眠数据不用，因为没戴手表时它只是按睡眠时间表估的。
 - **日历**：周视图，每台设备一条轨道。每个色块是那段时间占时最多的项目，颜色表示它的评价。
-- **设置**：外观（跟随系统 / 日间 / 夜间）、界面语言、时长规则、手机访问、AI Agent；也可以重新打开配置向导，或把分类规则重置为默认（重置前自动备份）。
+- **设置**：外观（跟随系统 / 日间 / 夜间）、界面语言、时长规则、手机访问、后台预计算（默认开启：每 5 分钟更新一次最近的数据，并提前算好常用视图，打开几乎不用等；过去的日子按天缓存在 `cache.sqlite` 里，90 天约 1 MB）、AI Agent；也可以重新打开配置向导，或把分类规则重置为默认（重置前自动备份）。
 - 中英双语，支持浅色和深色模式，配色经过色盲可辨识度校验，手机上也能正常看。
 
 ### 在手机上看
@@ -119,12 +121,14 @@ timetrace agent install     # 给 Claude Code、Codex、opencode 注册 MCP 服�
 ```bash
 timetrace summary --since 7d --group-by domain,evaluation
 timetrace timeline --date yesterday --device iphone
+timetrace rhythm --since 7d               # 按清醒日：起床、入睡、深度专注、拿起手机、外出、步数
+timetrace phonelog                        # iPhone 的离家/到家和步数记录有没有同步过来
 timetrace suggest --format json          # 列出还需要打标记的条目
 timetrace tag --keyword my-repo --domain 工作 --subdomain 开发 --evaluation 创造
 timetrace doctor                         # 检查数据是否在正常流入
 ```
 
-MCP 工具有：`summary`、`timeline`、`query`、`schema`、`taxonomy`、`suggest`、`tag`、`doctor`。其中 `tag` 会写入规则，使用说明里要求 Agent 先征得你的确认。可以直接问 Agent：「这周时间都花在哪了？」「帮我把还没分类的应用标一下。」
+MCP 工具有：`summary`、`timeline`、`rhythm`、`query`、`schema`、`taxonomy`、`suggest`、`tag`、`doctor`。其中 `tag` 会写入规则，使用说明里要求 Agent 先征得你的确认。可以直接问 Agent：「这周时间都花在哪了？」「帮我把还没分类的应用标一下。」
 
 ## 你的规则
 
@@ -133,6 +137,9 @@ MCP 工具有：`summary`、`timeline`、`query`、`schema`、`taxonomy`、`sugg
 - `mac_rules`：从上往下，先匹配到的生效；窗口标题规则排在整应用的兜底规则之前。`"."` 表示任意标题。
 - `app_defaults`：iPhone/iPad 应用，按 bundle id 归类。
 - `duration_rules`：怎样算「一次」使用，以及多久算「久」。
+- `afk_grace`（可选）：如 `{minutes: 10, subdomains: [科研]}`——这些子领域里，短于该时长的无操作仍计入（读论文不碰键盘）；其他类别照旧按 ActivityWatch 的 3 分钟空闲扣除。
+- `context_inherit`（可选）：有些窗口的标题从不说明在做什么——Claude 桌面端永远只叫「Claude」，终端标题是用户名。设置后，这些窗口按前后时间段的主导项目归类。例如 `{rules: [user-app-Claude, terminal-wissen], window_minutes: 20, min_share: 0.6, from_domains: [学习, 工作]}`：被这些规则命中的时段，看前后各 20 分钟；若某个子领域占到合格时长（`from_domains` / `from_subdomains` 里的、且不是列表中规则命中的时段）的 60% 以上，就归到它时长最多的项目，否则保持原分类。改判过的时段 `rule` 以 `>context` 结尾。
+- `agent_activity`（默认 `true`）：给每段时间标上当时 Claude Code / Codex / opencode 是否在工作，读它们的本地日志（`~/.claude/projects`、`~/.codex/sessions`、opencode 数据库；只看时间，不读提问和回复）。可用 `timetrace summary --group-by evaluation,agent` 分组；看板在每类评价下显示其中有多少是 Agent 在跑——消遣里的这部分多半是在等 Agent。设为 `false` 关闭。
 - `timetrace config import categories.yaml`：直接采用一个现有的规则文件。`timetrace config reset --lang zh`：从内置规则库重新生成。
 - 可选：`timetrace sync-aw --apply` 把领域树同步到 ActivityWatch 自己的分类里，会先备份它原来的设置。
 
@@ -149,6 +156,7 @@ MCP 工具有：`summary`、`timeline`、`query`、`schema`、`taxonomy`、`sugg
 - **iPhone/iPad 只有应用级数据。** 屏幕使用时间不记录页面标题和聊天对象，所以微信不论是工作还是家人聊天，都只能算「即时通讯」。
 - **暂不支持 Apple Watch、Apple TV、Vision Pro**：还没验证过它们的使用记录会不会同步到 Mac。
 - **iPhone/iPad 数据的导入可能被系统更新打断。** 导入依靠 `aw-import-screentime` 读取苹果未公开的屏幕使用时间格式，macOS 更新后可能暂时失效，要等导入器跟进。`timetrace doctor` 和看板都会显示最近一次导入的时间。
+- **起床和入睡时间是推断出来的，不是测出来的。** 依据是设备什么时候安静下来。在 Mac 上看电影不碰键盘鼠标、出门几小时不碰手机，都可能被当成睡觉；iPhone 的屏幕使用时间同步慢了，时间也会先偏一点，等数据同步过来再自动修正。
 - **浏览器时间只到窗口标题这一级。** 想要网址级的细节，可以装 ActivityWatch 的[浏览器扩展](https://github.com/ActivityWatch/aw-watcher-web)。
 
 ## 卸载
