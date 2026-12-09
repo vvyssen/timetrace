@@ -6,6 +6,7 @@ or a game while you wait), so intervals get an `agent` field: whether some agent
 Only timestamps are read, never prompts or replies. Logs are append-only, so each file is parsed
 incrementally: the cache keeps the byte offset and the turn still open at the end of it.
 """
+import contextlib
 import datetime as dt
 import glob
 import json
@@ -141,12 +142,11 @@ def _opencode_spans(since):
     if not os.path.exists(db):
         return []
     try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-        rows = con.execute(
-            "select json_extract(data,'$.time.created'), json_extract(data,'$.time.completed') from message "
-            "where json_extract(data,'$.role')='assistant' and time_created >= ? order by time_created",
-            (int(since * 1000),)).fetchall()
-        con.close()
+        with contextlib.closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)) as con:
+            rows = con.execute(
+                "select json_extract(data,'$.time.created'), json_extract(data,'$.time.completed') from message "
+                "where json_extract(data,'$.role')='assistant' and time_created >= ? order by time_created",
+                (int(since * 1000),)).fetchall()
     except sqlite3.Error:
         return []
     out = []

@@ -1,5 +1,6 @@
 """Range parsing and the read operations shared by the CLI and the MCP server."""
 import collections
+import contextlib
 import re
 import sqlite3
 from datetime import datetime, timedelta
@@ -103,9 +104,10 @@ def query(start, end, sql, device="all", limit=500):
         raise ValueError("Only SELECT / WITH queries are allowed")
     if ";" in sql:
         raise ValueError("Only a single statement is allowed")
-    cur = build_db(I.fetch_intervals(start, end, device)).execute(sql)
-    cols = [d[0] for d in cur.description]
-    return cols, [dict(zip(cols, r)) for r in cur.fetchmany(limit)]
+    with contextlib.closing(build_db(I.fetch_intervals(start, end, device))) as conn:
+        cur = conn.execute(sql)
+        cols = [d[0] for d in cur.description]
+        return cols, [dict(zip(cols, r)) for r in cur.fetchmany(limit)]
 
 
 def schema():

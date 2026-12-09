@@ -1,6 +1,7 @@
 """Turn raw ActivityWatch events into 领域 / 子领域 / 项目 / 评价 (domain / subdomain / project / evaluation)."""
 import bisect
 import collections
+import contextlib
 import datetime as dt
 import functools
 import json
@@ -143,11 +144,10 @@ def _opencode_load(lo_ms, hi_ms):
     times, dirs = [], []
     if paths.OPENCODE_DB.exists():
         try:
-            con = sqlite3.connect(f"file:{paths.OPENCODE_DB}?mode=ro", uri=True, timeout=2)
-            rows = con.execute(
-                "select m.time_created, s.directory from message m join session s on s.id = m.session_id "
-                "where m.time_created between ? and ? order by m.time_created", (lo_ms, hi_ms)).fetchall()
-            con.close()
+            with contextlib.closing(sqlite3.connect(f"file:{paths.OPENCODE_DB}?mode=ro", uri=True, timeout=2)) as con:
+                rows = con.execute(
+                    "select m.time_created, s.directory from message m join session s on s.id = m.session_id "
+                    "where m.time_created between ? and ? order by m.time_created", (lo_ms, hi_ms)).fetchall()
             times, dirs = [r[0] for r in rows], [r[1] for r in rows]
         except Exception:
             pass  # locked / schema change: leave the window unresolved

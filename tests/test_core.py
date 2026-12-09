@@ -581,6 +581,20 @@ def test_day_cache_matches_live_computation_and_reuses_finished_days(tt, monkeyp
     assert calls
 
 
+def test_store_closes_sqlite_file_descriptors(tt):
+    import os
+    import timetrace.store as store
+    importlib.reload(store)
+    before = len(os.listdir("/dev/fd"))
+    for i in range(40):
+        store._save(f"2026-11-{i % 28 + 1:02d}", {"sig": "s", "computed": 1.0, "final": True, "rows": []})
+        store._has("2026-11-01", "s")
+        store._load("2026-11-01", "s")
+    store.status()
+    store.clear()
+    assert len(os.listdir("/dev/fd")) <= before + 2
+
+
 def test_afk_grace_only_lengthens_the_chosen_subdomains(tt, monkeypatch):
     import timetrace.intervals as I
     t = lambda m: (T0 + dt.timedelta(minutes=m)).isoformat()

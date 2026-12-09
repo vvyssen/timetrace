@@ -14,6 +14,7 @@ ActivityWatch clips events to the requested range, so a day holds exactly the ti
 across midnight becomes two rows, which the timeline and the sitting/pickup logic join again.
 """
 import collections
+import contextlib
 import hashlib
 import json
 import sqlite3
@@ -54,12 +55,17 @@ def version():
 
 
 # ---- SQLite -------------------------------------------------------------------------------------
+@contextlib.contextmanager
 def _db():
     paths.ensure_dirs()
     con = sqlite3.connect(paths.CACHE_DB, timeout=10)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, sig TEXT, computed REAL, final INTEGER, rows BLOB)")
-    return con
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+        con.execute("CREATE TABLE IF NOT EXISTS days (day TEXT PRIMARY KEY, sig TEXT, computed REAL, final INTEGER, rows BLOB)")
+        with con:
+            yield con
+    finally:
+        con.close()
 
 
 def _pack(rows):

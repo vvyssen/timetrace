@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import resource
 import secrets
 import subprocess
 import threading
@@ -459,6 +460,8 @@ class Handler(SimpleHTTPRequestHandler):
         if u.path in routes:
             try:
                 return self._json(routes[u.path]())
+            except (BrokenPipeError, ConnectionResetError):
+                return
             except Exception as e:
                 return self._json({"error": f"{type(e).__name__}: {e}"}, 500)
         if u.path not in ("/", "/index.html"):
@@ -523,7 +526,19 @@ def rebind():
     return True
 
 
+def _raise_nofile(target=4096):
+    """macOS launchd starts user agents with a soft RLIMIT_NOFILE of 256, which a busy threaded server can hit."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        want = target if hard == resource.RLIM_INFINITY else min(target, hard)
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    except (ValueError, OSError):
+        pass
+
+
 def main():
+    _raise_nofile()
     port = int(os.environ.get("TIMETRACE_PORT") or settings.load()["port"])
     store.on_refresh(warm)
     store.start()  # background precompute, if the setting is on
