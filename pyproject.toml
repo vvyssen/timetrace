@@ -1,6 +1,6 @@
 [project]
 name = "timetrace"
-version = "0.1.0"
+version = "0.2.0"
 description = "Automatic time tracking across Mac, iPhone and iPad — by purpose and value, with a local dashboard and an agent-friendly CLI / MCP server. A companion to ActivityWatch."
 readme = "README.md"
 license = "MIT"
